@@ -5,17 +5,19 @@
 #include "Engine/Level.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
-#include "TimerManager.h"
+#include "Equipment/FGResourceScanner.h"
+#include "FGGameState.h"
 #include "FGPlayerController.h"
 #include "FGPlayerState.h"
 #include "FGPortableMiner.h"
+#include "FGResourceSettings.h"
+#include "Resources/FGItemDescriptor.h"
 #include "Resources/FGResourceDeposit.h"
+#include "TimerManager.h"
 #include "UObject/UnrealType.h"
 
-namespace
+namespace ClusteredNodesSubsystemInternal
 {
-	constexpr float ClusterGroupingRadius = 5000.0f;
-
 	class FScopedBoolReset
 	{
 	public:
@@ -59,42 +61,6 @@ namespace
 		return Left.Roll < Right.Roll;
 	}
 
-	bool IsNodeDataLess(const FClusteredNodeData& Left, const FClusteredNodeData& Right)
-	{
-		const FString LeftResource = Left.ResourceClass.ToString();
-		const FString RightResource = Right.ResourceClass.ToString();
-		if (LeftResource != RightResource)
-		{
-			return LeftResource < RightResource;
-		}
-		if (Left.Location != Right.Location)
-		{
-			return IsVectorLess(Left.Location, Right.Location);
-		}
-		if (Left.Rotation != Right.Rotation)
-		{
-			return IsRotatorLess(Left.Rotation, Right.Rotation);
-		}
-		if (Left.Purity != Right.Purity)
-		{
-			return Left.Purity < Right.Purity;
-		}
-		if (Left.Amount != Right.Amount)
-		{
-			return Left.Amount < Right.Amount;
-		}
-		return static_cast<uint8>(Left.ResourceForm) < static_cast<uint8>(Right.ResourceForm);
-	}
-
-	bool IsDestinationLess(const FClusteredNodeData& Left, const FClusteredNodeData& Right)
-	{
-		if (Left.Location != Right.Location)
-		{
-			return IsVectorLess(Left.Location, Right.Location);
-		}
-		return IsRotatorLess(Left.Rotation, Right.Rotation);
-	}
-
 	bool IsPlannedAssignmentLess(
 		const FClusteredNodePlannedAssignment& Left,
 		const FClusteredNodePlannedAssignment& Right)
@@ -121,7 +87,11 @@ namespace
 		{
 			return Left.Amount < Right.Amount;
 		}
-		return static_cast<uint8>(Left.ResourceForm) < static_cast<uint8>(Right.ResourceForm);
+		if (Left.ResourceForm != Right.ResourceForm)
+		{
+			return static_cast<uint8>(Left.ResourceForm) < static_cast<uint8>(Right.ResourceForm);
+		}
+		return Left.DestinationNodePath.ToString() < Right.DestinationNodePath.ToString();
 	}
 
 	bool IsResourceNodeActorLess(const AFGResourceNode& Left, const AFGResourceNode& Right)
@@ -149,30 +119,35 @@ namespace
 		return Left.GetPathName() < Right.GetPathName();
 	}
 
-	template<typename ElementType>
-	void ShuffleArray(TArray<ElementType>& Values, FRandomStream& RandomStream)
+	UFunction* FindZeroParamFunction(UObject* Object, const TCHAR* FunctionName)
 	{
-		for (int32 Index = Values.Num() - 1; Index > 0; --Index)
+		UFunction* Function = Object ? Object->FindFunction(FunctionName) : nullptr;
+		return (Function && Function->ParmsSize == 0) ? Function : nullptr;
+	}
+
+	bool TryReadPurityOverride(const AFGResourceNode* Node, EResourcePurity& OutPurityOverride)
+	{
+		if (!Node)
 		{
-			const int32 SwapIndex = RandomStream.RandRange(0, Index);
-			Values.Swap(Index, SwapIndex);
+			return false;
 		}
+		const FProperty* Property = AFGResourceNode::StaticClass()->FindPropertyByName(TEXT("mPurityOverride"));
+		if (const FByteProperty* ByteProperty = CastField<FByteProperty>(Property))
+		{
+			OutPurityOverride = static_cast<EResourcePurity>(ByteProperty->GetPropertyValue_InContainer(Node));
+			return true;
+		}
+		if (const FEnumProperty* EnumProperty = CastField<FEnumProperty>(Property))
+		{
+			if (const FNumericProperty* UnderlyingProperty = EnumProperty->GetUnderlyingProperty())
+			{
+				OutPurityOverride = static_cast<EResourcePurity>(
+					UnderlyingProperty->GetSignedIntPropertyValue(EnumProperty->ContainerPtrToValuePtr<void>(Node)));
+				return true;
+			}
+		}
+		return false;
 	}
-
-	FClusteredNodePlannedAssignment MakeAssignment(
-		const FClusteredNodeData& Source,
-		const FClusteredNodeData& Destination)
-	{
-		FClusteredNodePlannedAssignment Assignment;
-		Assignment.ResourceClass = Source.ResourceClass;
-		Assignment.DestinationLocation = Destination.Location;
-		Assignment.DestinationRotation = Destination.Rotation;
-		Assignment.Purity = Source.Purity;
-		Assignment.Amount = Source.Amount;
-		Assignment.ResourceForm = Source.ResourceForm;
-		return Assignment;
-	}
-
 }
 
 AClusteredNodesSubsystem::AClusteredNodesSubsystem()
@@ -190,25 +165,79 @@ void AClusteredNodesSubsystem::BeginPlay()
 	}
 	if (HasAuthority() && bSeedStateHandled && bGenerateLayoutOnBeginPlay)
 	{
-		CollectResourceNodes();
-		BuildPlannedLayout(RandomizationSeed);
-		if (PlannedLayout.Num() == 459 && ApplyPlannedLayout())
+		int32 OccupiedNodeCount = 0;
+		int32 RadarTowerCount = 0;
+		if (HasRerollSafetyBlockers(OccupiedNodeCount, RadarTowerCount))
 		{
-			bClusteredNodesInitialized = true;
+			UE_LOG(
+				LogTemp,
+				Warning,
+				TEXT("ClusteredNodes initial generation skipped: safety blockers detected (occupiedNodes=%d radarTowers=%d); preserving existing layout"),
+				OccupiedNodeCount,
+				RadarTowerCount
+			);
 			bGenerateLayoutOnBeginPlay = false;
+			if (OccupiedNodeCount > 0 || RadarTowerCount > 0)
+			{
+				bAutoGenerationSkipped = true;
+			}
+		}
+		else
+		{
+			CollectResourceNodes();
+			const int32 EligibleNodeCount = ClusteredNodes.Num() + NonClusteredNodes.Num();
+			BuildPlannedLayout(RandomizationSeed);
+			if (EligibleNodeCount > 0 && PlannedLayout.Num() == EligibleNodeCount)
+			{
+				if (ApplyPlannedLayout())
+				{
+					bClusteredNodesInitialized = true;
+					bGenerateLayoutOnBeginPlay = false;
+					InvalidateResourceScannerCaches();
+				}
+				else
+				{
+					bGenerateLayoutOnBeginPlay = false;
+				}
+			}
+			else if (EligibleNodeCount > 0)
+			{
+				const AFGGameState* GameState = GetWorld() ? GetWorld()->GetGameState<AFGGameState>() : nullptr;
+				const uint8 NativeRandomizationMode = GameState
+					? static_cast<uint8>(GameState->GetNodeRandomization())
+					: 0;
+				UE_LOG(
+					LogTemp,
+					Error,
+					TEXT("ClusteredNodes initial generation skipped: planning failed for %d eligible nodes (nativeNodeRandomization=%u); save will not retry auto-generation on reload"),
+					EligibleNodeCount,
+					NativeRandomizationMode
+				);
+				bGenerateLayoutOnBeginPlay = false;
+				bAutoGenerationSkipped = true;
+			}
+			else
+			{
+				UE_LOG(
+					LogTemp,
+					Error,
+					TEXT("ClusteredNodes initial generation deferred: no eligible normal resource nodes found in world")
+				);
+				bGenerateLayoutOnBeginPlay = false;
+			}
 		}
 	}
-	if (HasAuthority() && bLinkedDepositsRemovedByReroll)
+	if (HasAuthority() && (bClusteredNodesInitialized || bLinkedDepositsRemovedByReroll))
 	{
-		ActivateLinkedDepositRemoval();
+		ActivateLinkedDepositManagement();
 	}
 }
 
 void AClusteredNodesSubsystem::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	UnregisterLinkedDepositRemovalHandler();
-	ClearDeferredLinkedDepositRemoval();
-	bLinkedDepositRemovalActivated = false;
+	UnregisterLinkedDepositHandler();
+	ClearDeferredLinkedDeposits();
+	bInitialLinkedDepositSweepCompleted = false;
 	RandomizedNodeSoftPaths.Reset();
 
 	// These arrays contain actor-derived state from this world only. Clear them before a map
@@ -225,9 +254,9 @@ void AClusteredNodesSubsystem::PostLoadGame_Implementation(const int32 SaveVersi
 	if (HasAuthority())
 	{
 		InitializeSeedState();
-		if (bLinkedDepositsRemovedByReroll)
+		if (bClusteredNodesInitialized || bLinkedDepositsRemovedByReroll)
 		{
-			ActivateLinkedDepositRemoval();
+			ActivateLinkedDepositManagement();
 		}
 	}
 }
@@ -256,6 +285,17 @@ void AClusteredNodesSubsystem::InitializeSeedState()
 		return;
 	}
 
+	if (bAutoGenerationSkipped)
+	{
+		bSeedStateHandled = true;
+		UE_LOG(
+			LogTemp,
+			Warning,
+			TEXT("ClusteredNodes auto-generation was previously skipped for this save; preserving existing layout")
+		);
+		return;
+	}
+
 	bSeedStateHandled = true;
 	RandomizationSeed = static_cast<int32>(FGuid::NewGuid().A);
 	bGenerateLayoutOnBeginPlay = true;
@@ -269,21 +309,43 @@ void AClusteredNodesSubsystem::InitializeSeedState()
 
 bool AClusteredNodesSubsystem::IsClusteredResource(const FName ResourceClass)
 {
-	static const TSet<FName> ClusteredResourceClasses =
-	{
-		FName(TEXT("Desc_OreIron_C")),
-		FName(TEXT("Desc_Stone_C")),
-		FName(TEXT("Desc_Coal_C")),
-		FName(TEXT("Desc_OreCopper_C")),
-		FName(TEXT("Desc_LiquidOil_C"))
-	};
+	return FClusteredNodesPlanner::IsClusteredResource(ResourceClass);
+}
 
-	return ClusteredResourceClasses.Contains(ResourceClass);
+bool AClusteredNodesSubsystem::CanDepositUseResource(const TSubclassOf<UFGResourceDescriptor> ResourceClass)
+{
+	if (!ResourceClass)
+	{
+		return false;
+	}
+
+	if (UFGItemDescriptor::GetForm(ResourceClass) != EResourceForm::RF_SOLID)
+	{
+		return false;
+	}
+
+	if (const UFGResourceSettings* ResourceSettings = UFGResourceSettings::Get())
+	{
+		if (!ResourceSettings->mResourceDepositTable.IsEmpty())
+		{
+			const FSoftObjectPath DesiredPath(ResourceClass.Get());
+			for (const FResourceDepositPackage& Package : ResourceSettings->mResourceDepositTable)
+			{
+				if (Package.ResourceClass.Get() == ResourceClass
+					|| (!DesiredPath.IsNull() && Package.ResourceClass.ToSoftObjectPath() == DesiredPath))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+	}
+
+	return true;
 }
 
 bool AClusteredNodesSubsystem::RebuildRandomizedNodeIdentitySet()
 {
-	constexpr int32 ExpectedNodeCount = 459;
 	RandomizedNodeSoftPaths.Reset();
 
 	for (TActorIterator<AFGResourceNode> It(GetWorld()); It; ++It)
@@ -297,12 +359,10 @@ bool AClusteredNodesSubsystem::RebuildRandomizedNodeIdentitySet()
 		}
 	}
 
-	if (RandomizedNodeSoftPaths.Num() != ExpectedNodeCount)
+	if (RandomizedNodeSoftPaths.IsEmpty())
 	{
 		UE_LOG(LogTemp, Warning,
-			TEXT("ClusteredNodes linked-deposit removal deferred: expected %d randomized node identities but found %d"),
-			ExpectedNodeCount, RandomizedNodeSoftPaths.Num());
-		RandomizedNodeSoftPaths.Reset();
+			TEXT("ClusteredNodes linked-deposit management deferred: no eligible normal resource node identities loaded yet"));
 		return false;
 	}
 
@@ -314,7 +374,7 @@ int32 AClusteredNodesSubsystem::DestroyLoadedLinkedDeposits(
 	int32& OutLoadedLinkedDepositCount)
 {
 	OutLoadedLinkedDepositCount = 0;
-	if (!HasAuthority() || RandomizedNodeSoftPaths.Num() != 459)
+	if (!HasAuthority() || RandomizedNodeSoftPaths.IsEmpty())
 	{
 		return 0;
 	}
@@ -363,7 +423,152 @@ int32 AClusteredNodesSubsystem::DestroyLoadedLinkedDeposits(
 	return DestroyedDepositCount;
 }
 
-void AClusteredNodesSubsystem::RegisterLinkedDepositRemovalHandler()
+bool AClusteredNodesSubsystem::SyncSolidLinkedDeposit(
+	AFGResourceDeposit* Deposit,
+	const TSubclassOf<UFGResourceDescriptor> DesiredResource) const
+{
+	if (!IsValid(Deposit) || !DesiredResource || !CanDepositUseResource(DesiredResource))
+	{
+		return false;
+	}
+
+	const FIntProperty* ResourcesLeftProperty =
+		FindFProperty<FIntProperty>(AFGResourceNode::StaticClass(), TEXT("mResourcesLeft"));
+	const FBoolProperty* DepositEmptiedProperty =
+		FindFProperty<FBoolProperty>(AFGResourceDeposit::StaticClass(), TEXT("mIsEmptied"));
+	UFunction* DepositTableRepNotify = ClusteredNodesSubsystemInternal::FindZeroParamFunction(Deposit, TEXT("OnRep_ResourceDepositTableIndex"));
+	UFunction* DepositResourceRepNotify = ClusteredNodesSubsystemInternal::FindZeroParamFunction(Deposit, TEXT("OnRep_ResourceClassOverride"));
+
+	if (!ResourcesLeftProperty || !DepositEmptiedProperty || !DepositTableRepNotify || !DepositResourceRepNotify)
+	{
+		UE_LOG(LogTemp, Error,
+			TEXT("ClusteredNodes linked deposit sync failed: deposit=%s missing reflection hook or property"),
+			*Deposit->GetPathName());
+		return false;
+	}
+
+	const int32 ResourcesLeft = ResourcesLeftProperty->GetPropertyValue_InContainer(Deposit);
+	const bool bWasEmptied = DepositEmptiedProperty->GetPropertyValue_InContainer(Deposit);
+
+	Deposit->SetOverrideResourceClass(DesiredResource);
+	Deposit->TrySetDesiredResourceType(DesiredResource);
+	Deposit->SetupResourceInfo();
+	Deposit->SetResourceClassOverride(DesiredResource);
+
+	Deposit->ProcessEvent(DepositTableRepNotify, nullptr);
+	Deposit->ProcessEvent(DepositResourceRepNotify, nullptr);
+
+	ResourcesLeftProperty->SetPropertyValue_InContainer(Deposit, ResourcesLeft);
+	DepositEmptiedProperty->SetPropertyValue_InContainer(Deposit, bWasEmptied);
+	if (bWasEmptied)
+	{
+		Deposit->PlayDepletedEffect(DesiredResource);
+	}
+
+	Deposit->FlushNetDormancy();
+	Deposit->ForceNetUpdate();
+
+	return Deposit->GetResourceClass() == DesiredResource;
+}
+
+void AClusteredNodesSubsystem::SyncLoadedLinkedDeposits(
+	ULevel* Level,
+	int32& OutLoadedLinkedDepositCount,
+	int32& OutUpdatedCount,
+	int32& OutDestroyedCount)
+{
+	OutLoadedLinkedDepositCount = 0;
+	OutUpdatedCount = 0;
+	OutDestroyedCount = 0;
+	if (!HasAuthority() || RandomizedNodeSoftPaths.IsEmpty())
+	{
+		return;
+	}
+
+	auto SyncIfLinkedToRandomizedNode = [this, &OutLoadedLinkedDepositCount, &OutUpdatedCount, &OutDestroyedCount](AFGResourceDeposit* Deposit)
+	{
+		if (!IsValid(Deposit))
+		{
+			return;
+		}
+
+		const FSoftObjectPath LinkedNodePath = Deposit->GetResourceNodeActor().ToSoftObjectPath();
+		if (LinkedNodePath.IsNull() || !RandomizedNodeSoftPaths.Contains(LinkedNodePath))
+		{
+			return;
+		}
+
+		++OutLoadedLinkedDepositCount;
+		AFGResourceNode* ParentNode = Deposit->GetResourceNodeActor().Get();
+		if (!ParentNode)
+		{
+			ParentNode = Deposit->GetResourceNodeActor().LoadSynchronous();
+		}
+		if (!IsValid(ParentNode) || ParentNode->GetResourceNodeType() != EResourceNodeType::Node)
+		{
+			return;
+		}
+
+		const TSubclassOf<UFGResourceDescriptor> DesiredResource = ParentNode->GetResourceClass();
+		if (!DesiredResource)
+		{
+			return;
+		}
+
+		if (!CanDepositUseResource(DesiredResource))
+		{
+			if (Deposit->Destroy())
+			{
+				++OutDestroyedCount;
+			}
+			else
+			{
+				UE_LOG(LogTemp, Error,
+					TEXT("ClusteredNodes failed to remove incompatible linked deposit=%s for non-solid resource=%s"),
+					*Deposit->GetPathName(), *DesiredResource->GetName());
+			}
+			return;
+		}
+
+		if (Deposit->GetResourceClass() == DesiredResource)
+		{
+			return;
+		}
+
+		if (SyncSolidLinkedDeposit(Deposit, DesiredResource))
+		{
+			++OutUpdatedCount;
+		}
+		else
+		{
+			UE_LOG(LogTemp, Warning,
+				TEXT("ClusteredNodes removing linked deposit=%s after sync mismatch for resource=%s"),
+				*Deposit->GetPathName(), *DesiredResource->GetName());
+			if (Deposit->Destroy())
+			{
+				++OutDestroyedCount;
+			}
+		}
+	};
+
+	if (Level)
+	{
+		const TArray<TObjectPtr<AActor>> LevelActors = Level->Actors;
+		for (AActor* Actor : LevelActors)
+		{
+			SyncIfLinkedToRandomizedNode(Cast<AFGResourceDeposit>(Actor));
+		}
+	}
+	else
+	{
+		for (TActorIterator<AFGResourceDeposit> It(GetWorld()); It; ++It)
+		{
+			SyncIfLinkedToRandomizedNode(*It);
+		}
+	}
+}
+
+void AClusteredNodesSubsystem::RegisterLinkedDepositHandler()
 {
 	if (!LinkedDepositLevelAddedHandle.IsValid())
 	{
@@ -372,7 +577,7 @@ void AClusteredNodesSubsystem::RegisterLinkedDepositRemovalHandler()
 	}
 }
 
-void AClusteredNodesSubsystem::UnregisterLinkedDepositRemovalHandler()
+void AClusteredNodesSubsystem::UnregisterLinkedDepositHandler()
 {
 	if (LinkedDepositLevelAddedHandle.IsValid())
 	{
@@ -381,16 +586,25 @@ void AClusteredNodesSubsystem::UnregisterLinkedDepositRemovalHandler()
 	}
 }
 
-void AClusteredNodesSubsystem::ActivateLinkedDepositRemoval()
+void AClusteredNodesSubsystem::ActivateLinkedDepositManagement()
 {
-	if (!HasAuthority() || !bLinkedDepositsRemovedByReroll || bLinkedDepositRemovalActivated)
+	if (!HasAuthority() || (!bClusteredNodesInitialized && !bLinkedDepositsRemovedByReroll))
 	{
 		return;
 	}
 
-	bLinkedDepositRemovalActivated = true;
-	RegisterLinkedDepositRemovalHandler();
-	if (RebuildRandomizedNodeIdentitySet())
+	RegisterLinkedDepositHandler();
+	if (bInitialLinkedDepositSweepCompleted)
+	{
+		return;
+	}
+
+	if (!RebuildRandomizedNodeIdentitySet())
+	{
+		return;
+	}
+
+	if (bLinkedDepositsRemovedByReroll)
 	{
 		int32 LoadedLinkedDepositCount = 0;
 		const int32 DestroyedDepositCount = DestroyLoadedLinkedDeposits(nullptr, LoadedLinkedDepositCount);
@@ -398,18 +612,42 @@ void AClusteredNodesSubsystem::ActivateLinkedDepositRemoval()
 			TEXT("ClusteredNodes linked deposits removed after reroll: loaded=%d destroyed=%d"),
 			LoadedLinkedDepositCount, DestroyedDepositCount);
 	}
+	else
+	{
+		int32 LoadedLinkedDepositCount = 0;
+		int32 UpdatedDepositCount = 0;
+		int32 DestroyedDepositCount = 0;
+		SyncLoadedLinkedDeposits(nullptr, LoadedLinkedDepositCount, UpdatedDepositCount, DestroyedDepositCount);
+		if (UpdatedDepositCount > 0 || DestroyedDepositCount > 0)
+		{
+			UE_LOG(LogTemp, Warning,
+				TEXT("ClusteredNodes linked deposits synced on load: loaded=%d updated=%d destroyedIncompatible=%d"),
+				LoadedLinkedDepositCount, UpdatedDepositCount, DestroyedDepositCount);
+		}
+	}
+
+	bInitialLinkedDepositSweepCompleted = true;
 }
 
 void AClusteredNodesSubsystem::HandleLevelAddedToWorld(ULevel* InLevel, UWorld* InWorld)
 {
-	if (!HasAuthority() || !bLinkedDepositsRemovedByReroll || InWorld != GetWorld() || !InLevel)
+	if (!HasAuthority()
+		|| (!bClusteredNodesInitialized && !bLinkedDepositsRemovedByReroll)
+		|| InWorld != GetWorld()
+		|| !InLevel)
 	{
 		return;
 	}
 
-	if (RandomizedNodeSoftPaths.Num() != 459 && !RebuildRandomizedNodeIdentitySet())
+	if (RandomizedNodeSoftPaths.IsEmpty() && !RebuildRandomizedNodeIdentitySet())
 	{
 		return;
+	}
+
+	if (!bInitialLinkedDepositSweepCompleted)
+	{
+		bInitialLinkedDepositSweepCompleted = true;
+		QueueAllLoadedLinkedDeposits();
 	}
 
 	QueueLinkedDepositsFromStreamingLevel(InLevel);
@@ -417,7 +655,10 @@ void AClusteredNodesSubsystem::HandleLevelAddedToWorld(ULevel* InLevel, UWorld* 
 
 void AClusteredNodesSubsystem::QueueLinkedDepositsFromStreamingLevel(ULevel* Level)
 {
-	if (!Level || !HasAuthority() || !bLinkedDepositsRemovedByReroll || RandomizedNodeSoftPaths.Num() != 459)
+	if (!Level
+		|| !HasAuthority()
+		|| (!bClusteredNodesInitialized && !bLinkedDepositsRemovedByReroll)
+		|| RandomizedNodeSoftPaths.IsEmpty())
 	{
 		return;
 	}
@@ -436,9 +677,9 @@ void AClusteredNodesSubsystem::QueueLinkedDepositsFromStreamingLevel(ULevel* Lev
 		if (!LinkedNodePath.IsNull() && RandomizedNodeSoftPaths.Contains(LinkedNodePath))
 		{
 			const TWeakObjectPtr<AFGResourceDeposit> WeakDeposit(Deposit);
-			if (!PendingLinkedDepositRemovals.Contains(WeakDeposit))
+			if (!PendingLinkedDeposits.Contains(WeakDeposit))
 			{
-				PendingLinkedDepositRemovals.Add(WeakDeposit);
+				PendingLinkedDeposits.Add(WeakDeposit);
 				++NewlyQueuedCount;
 			}
 		}
@@ -450,25 +691,68 @@ void AClusteredNodesSubsystem::QueueLinkedDepositsFromStreamingLevel(ULevel* Lev
 	}
 
 	UE_LOG(LogTemp, Warning,
-		TEXT("ClusteredNodes linked deposits queued after streaming: queued=%d level=%s"),
-		NewlyQueuedCount, *Level->GetOutermost()->GetName());
+		TEXT("ClusteredNodes linked deposits queued after streaming: queued=%d mode=%s level=%s"),
+		NewlyQueuedCount,
+		bLinkedDepositsRemovedByReroll ? TEXT("remove") : TEXT("sync"),
+		*Level->GetOutermost()->GetName());
 
-	if (!bDeferredLinkedDepositRemovalScheduled)
+	if (!bDeferredLinkedDepositProcessingScheduled && GetWorld())
 	{
-		bDeferredLinkedDepositRemovalScheduled = true;
-		DeferredLinkedDepositRemovalTimerHandle = GetWorld()->GetTimerManager().SetTimerForNextTick(
-			FTimerDelegate::CreateUObject(this, &AClusteredNodesSubsystem::ProcessDeferredLinkedDepositRemoval));
+		bDeferredLinkedDepositProcessingScheduled = true;
+		DeferredLinkedDepositTimerHandle = GetWorld()->GetTimerManager().SetTimerForNextTick(
+			FTimerDelegate::CreateUObject(this, &AClusteredNodesSubsystem::ProcessDeferredLinkedDeposits));
 	}
 }
 
-void AClusteredNodesSubsystem::ProcessDeferredLinkedDepositRemoval()
+void AClusteredNodesSubsystem::QueueAllLoadedLinkedDeposits()
 {
-	bDeferredLinkedDepositRemovalScheduled = false;
-	DeferredLinkedDepositRemovalTimerHandle = FTimerHandle();
+	if (!HasAuthority()
+		|| (!bClusteredNodesInitialized && !bLinkedDepositsRemovedByReroll)
+		|| RandomizedNodeSoftPaths.IsEmpty()
+		|| !GetWorld())
+	{
+		return;
+	}
 
-	TSet<TWeakObjectPtr<AFGResourceDeposit>> PendingDeposits = MoveTemp(PendingLinkedDepositRemovals);
-	PendingLinkedDepositRemovals.Reset();
-	if (!HasAuthority() || !bLinkedDepositsRemovedByReroll || RandomizedNodeSoftPaths.Num() != 459)
+	int32 NewlyQueuedCount = 0;
+	for (TActorIterator<AFGResourceDeposit> It(GetWorld()); It; ++It)
+	{
+		AFGResourceDeposit* Deposit = *It;
+		if (!IsValid(Deposit))
+		{
+			continue;
+		}
+
+		const FSoftObjectPath LinkedNodePath = Deposit->GetResourceNodeActor().ToSoftObjectPath();
+		if (!LinkedNodePath.IsNull() && RandomizedNodeSoftPaths.Contains(LinkedNodePath))
+		{
+			const TWeakObjectPtr<AFGResourceDeposit> WeakDeposit(Deposit);
+			if (!PendingLinkedDeposits.Contains(WeakDeposit))
+			{
+				PendingLinkedDeposits.Add(WeakDeposit);
+				++NewlyQueuedCount;
+			}
+		}
+	}
+
+	if (NewlyQueuedCount > 0 && !bDeferredLinkedDepositProcessingScheduled)
+	{
+		bDeferredLinkedDepositProcessingScheduled = true;
+		DeferredLinkedDepositTimerHandle = GetWorld()->GetTimerManager().SetTimerForNextTick(
+			FTimerDelegate::CreateUObject(this, &AClusteredNodesSubsystem::ProcessDeferredLinkedDeposits));
+	}
+}
+
+void AClusteredNodesSubsystem::ProcessDeferredLinkedDeposits()
+{
+	bDeferredLinkedDepositProcessingScheduled = false;
+	DeferredLinkedDepositTimerHandle = FTimerHandle();
+
+	TSet<TWeakObjectPtr<AFGResourceDeposit>> QueuedDeposits = MoveTemp(PendingLinkedDeposits);
+	PendingLinkedDeposits.Reset();
+	if (!HasAuthority()
+		|| (!bClusteredNodesInitialized && !bLinkedDepositsRemovedByReroll)
+		|| RandomizedNodeSoftPaths.IsEmpty())
 	{
 		return;
 	}
@@ -480,7 +764,8 @@ void AClusteredNodesSubsystem::ProcessDeferredLinkedDepositRemoval()
 	}
 
 	int32 DestroyedDepositCount = 0;
-	for (const TWeakObjectPtr<AFGResourceDeposit>& WeakDeposit : PendingDeposits)
+	int32 UpdatedDepositCount = 0;
+	for (const TWeakObjectPtr<AFGResourceDeposit>& WeakDeposit : QueuedDeposits)
 	{
 		AFGResourceDeposit* Deposit = WeakDeposit.Get();
 		if (!IsValid(Deposit) || Deposit->GetWorld() != World)
@@ -489,29 +774,109 @@ void AClusteredNodesSubsystem::ProcessDeferredLinkedDepositRemoval()
 		}
 
 		const FSoftObjectPath LinkedNodePath = Deposit->GetResourceNodeActor().ToSoftObjectPath();
-		if (!LinkedNodePath.IsNull() && RandomizedNodeSoftPaths.Contains(LinkedNodePath) && Deposit->Destroy())
+		if (LinkedNodePath.IsNull() || !RandomizedNodeSoftPaths.Contains(LinkedNodePath))
 		{
-			++DestroyedDepositCount;
+			continue;
+		}
+
+		if (bLinkedDepositsRemovedByReroll)
+		{
+			if (Deposit->Destroy())
+			{
+				++DestroyedDepositCount;
+			}
+			continue;
+		}
+
+		AFGResourceNode* ParentNode = Deposit->GetResourceNodeActor().Get();
+		if (!ParentNode)
+		{
+			ParentNode = Deposit->GetResourceNodeActor().LoadSynchronous();
+		}
+		if (!IsValid(ParentNode) || ParentNode->GetResourceNodeType() != EResourceNodeType::Node)
+		{
+			continue;
+		}
+
+		const TSubclassOf<UFGResourceDescriptor> DesiredResource = ParentNode->GetResourceClass();
+		if (!DesiredResource)
+		{
+			continue;
+		}
+
+		if (!CanDepositUseResource(DesiredResource))
+		{
+			if (Deposit->Destroy())
+			{
+				++DestroyedDepositCount;
+			}
+		}
+		else if (Deposit->GetResourceClass() != DesiredResource)
+		{
+			if (SyncSolidLinkedDeposit(Deposit, DesiredResource))
+			{
+				++UpdatedDepositCount;
+			}
+			else if (Deposit->Destroy())
+			{
+				++DestroyedDepositCount;
+			}
 		}
 	}
 
-	if (DestroyedDepositCount > 0)
+	if (DestroyedDepositCount > 0 || UpdatedDepositCount > 0)
 	{
 		UE_LOG(LogTemp, Warning,
-			TEXT("ClusteredNodes linked deposits removed after deferred streaming: destroyed=%d"),
+			TEXT("ClusteredNodes linked deposits processed after deferred streaming: mode=%s updated=%d destroyed=%d"),
+			bLinkedDepositsRemovedByReroll ? TEXT("remove") : TEXT("sync"),
+			UpdatedDepositCount,
 			DestroyedDepositCount);
 	}
 }
 
-void AClusteredNodesSubsystem::ClearDeferredLinkedDepositRemoval()
+void AClusteredNodesSubsystem::ClearDeferredLinkedDeposits()
 {
-	if (UWorld* World = GetWorld(); World && DeferredLinkedDepositRemovalTimerHandle.IsValid())
+	if (UWorld* World = GetWorld(); World && DeferredLinkedDepositTimerHandle.IsValid())
 	{
-		World->GetTimerManager().ClearTimer(DeferredLinkedDepositRemovalTimerHandle);
+		World->GetTimerManager().ClearTimer(DeferredLinkedDepositTimerHandle);
 	}
-	DeferredLinkedDepositRemovalTimerHandle = FTimerHandle();
-	bDeferredLinkedDepositRemovalScheduled = false;
-	PendingLinkedDepositRemovals.Reset();
+	DeferredLinkedDepositTimerHandle = FTimerHandle();
+	bDeferredLinkedDepositProcessingScheduled = false;
+	PendingLinkedDeposits.Reset();
+}
+
+void AClusteredNodesSubsystem::InvalidateResourceScannerCaches() const
+{
+	UWorld* const World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	const FBoolProperty* NodeClustersUpToDateProperty =
+		FindFProperty<FBoolProperty>(AFGResourceScanner::StaticClass(), TEXT("mNodeClustersUpToDate"));
+	if (!NodeClustersUpToDateProperty)
+	{
+		return;
+	}
+
+	int32 InvalidatedCount = 0;
+	for (TActorIterator<AFGResourceScanner> It(World); It; ++It)
+	{
+		AFGResourceScanner* Scanner = *It;
+		if (IsValid(Scanner))
+		{
+			NodeClustersUpToDateProperty->SetPropertyValue_InContainer(Scanner, false);
+			++InvalidatedCount;
+		}
+	}
+
+	if (InvalidatedCount > 0)
+	{
+		UE_LOG(LogTemp, Warning,
+			TEXT("ClusteredNodes invalidated %d loaded AFGResourceScanner cluster cache(s)"),
+			InvalidatedCount);
+	}
 }
 
 void AClusteredNodesSubsystem::CollectResourceNodes()
@@ -540,6 +905,7 @@ void AClusteredNodesSubsystem::CollectResourceNodes()
 		}
 
 		FClusteredNodeData NodeData;
+		NodeData.NodeSoftPath = FSoftObjectPath(ResourceNode);
 		NodeData.ResourceClass = ResourceNode->GetResourceClass()->GetFName();
 		NodeData.Location = ResourceNode->GetActorLocation();
 		NodeData.Rotation = ResourceNode->GetActorRotation();
@@ -572,564 +938,32 @@ void AClusteredNodesSubsystem::BuildPlannedLayout(const int32 PlanningSeed)
 {
 	PlannedLayout.Reset();
 
-	TArray<FClusteredNodeData> Destinations = ClusteredNodes;
-	Destinations.Append(NonClusteredNodes);
-	Destinations.Sort(IsDestinationLess);
+	const FClusteredNodesPlanSettings PlanSettings;
+	FClusteredNodesPlanResult PlanResult = FClusteredNodesPlanner::BuildPlan(
+		ClusteredNodes,
+		NonClusteredNodes,
+		PlanningSeed,
+		PlanSettings);
 
-	TArray<FName> ClusteredResourceClasses =
-	{
-		FName(TEXT("Desc_Coal_C")),
-		FName(TEXT("Desc_LiquidOil_C")),
-		FName(TEXT("Desc_OreCopper_C")),
-		FName(TEXT("Desc_OreIron_C")),
-		FName(TEXT("Desc_Stone_C"))
-	};
-	ClusteredResourceClasses.Sort([](const FName Left, const FName Right)
-	{
-		return Left.ToString() < Right.ToString();
-	});
-
-	FRandomStream RandomStream(PlanningSeed);
-	ShuffleArray(ClusteredResourceClasses, RandomStream);
-
-	// A clustered destination claims every destination within the grouping radius. Consequently,
-	// every connected component of the radius graph must be owned by one clustered resource or
-	// left entirely for the individually-randomized non-clustered pool.
-	TArray<TArray<int32>> DestinationComponents;
-	TArray<bool> Visited;
-	Visited.Init(false, Destinations.Num());
-	for (int32 StartIndex = 0; StartIndex < Destinations.Num(); ++StartIndex)
-	{
-		if (Visited[StartIndex])
-		{
-			continue;
-		}
-
-		TArray<int32>& Component = DestinationComponents.AddDefaulted_GetRef();
-		TArray<int32> Pending;
-		Pending.Add(StartIndex);
-		Visited[StartIndex] = true;
-		while (!Pending.IsEmpty())
-		{
-			const int32 CurrentIndex = Pending.Pop(EAllowShrinking::No);
-			Component.Add(CurrentIndex);
-			for (int32 CandidateIndex = 0; CandidateIndex < Destinations.Num(); ++CandidateIndex)
-			{
-				if (!Visited[CandidateIndex]
-					&& FVector::DistSquared(Destinations[CurrentIndex].Location, Destinations[CandidateIndex].Location)
-						<= FMath::Square(ClusterGroupingRadius))
-				{
-					Visited[CandidateIndex] = true;
-					Pending.Add(CandidateIndex);
-				}
-			}
-		}
-		Component.Sort();
-	}
-
-	// Canonicalize first, then seed-shuffle to vary which spatial components each save receives.
-	DestinationComponents.Sort([&Destinations](const TArray<int32>& Left, const TArray<int32>& Right)
-	{
-		return IsDestinationLess(Destinations[Left[0]], Destinations[Right[0]]);
-	});
-	ShuffleArray(DestinationComponents, RandomStream);
-
-	TArray<FClusteredNodeData> SortedClusteredSources = ClusteredNodes;
-	SortedClusteredSources.Sort(IsNodeDataLess);
-
-	TArray<int32> MultiNodeComponents;
-	TArray<int32> SingletonComponents;
-	int32 ClusterDestinationCount = 0;
-	for (int32 ComponentIndex = 0; ComponentIndex < DestinationComponents.Num(); ++ComponentIndex)
-	{
-		if (DestinationComponents[ComponentIndex].Num() >= 2)
-		{
-			MultiNodeComponents.Add(ComponentIndex);
-			ClusterDestinationCount += DestinationComponents[ComponentIndex].Num();
-		}
-		else
-		{
-			SingletonComponents.Add(ComponentIndex);
-		}
-	}
-
-	const int32 RequiredNonClusteredDestinations = NonClusteredNodes.Num();
-	if (SingletonComponents.Num() < RequiredNonClusteredDestinations)
+	if (!PlanResult.bSucceeded)
 	{
 		UE_LOG(LogTemp, Error,
-			TEXT("ClusteredNodes planning conflict: cluster-site reservation requires %d non-clustered singleton destinations but only %d are available (clusterSites=%d clusterDestinations=%d)"),
-			RequiredNonClusteredDestinations, SingletonComponents.Num(), MultiNodeComponents.Num(), ClusterDestinationCount);
-		PlannedLayout.Reset();
+			TEXT("ClusteredNodes planning conflict: %s"),
+			*PlanResult.FailureReason);
 		return;
 	}
 
-	TArray<int32> ClusteredResourceCounts;
-	for (const FName ResourceClass : ClusteredResourceClasses)
-	{
-		int32 ResourceCount = 0;
-		for (const FClusteredNodeData& Source : SortedClusteredSources)
-		{
-			ResourceCount += Source.ResourceClass == ResourceClass;
-		}
-		ClusteredResourceCounts.Add(ResourceCount);
-	}
-
-	// Reserve every authored multi-node site for one common resource. Components are processed
-	// largest-first; seeded ranks provide deterministic variety among equal-sized sites/resources.
-	TArray<int32> ComponentRank;
-	ComponentRank.SetNum(DestinationComponents.Num());
-	for (int32 Rank = 0; Rank < DestinationComponents.Num(); ++Rank)
-	{
-		ComponentRank[Rank] = Rank;
-	}
-	MultiNodeComponents.Sort([&DestinationComponents, &ComponentRank](const int32 Left, const int32 Right)
-	{
-		return DestinationComponents[Left].Num() != DestinationComponents[Right].Num()
-			? DestinationComponents[Left].Num() > DestinationComponents[Right].Num()
-			: ComponentRank[Left] < ComponentRank[Right];
-	});
-
-	TArray<int32> ClusteredResourcePriority;
-	for (int32 ResourceIndex = 0; ResourceIndex < ClusteredResourceClasses.Num(); ++ResourceIndex)
-	{
-		ClusteredResourcePriority.Add(ResourceIndex);
-	}
-	ShuffleArray(ClusteredResourcePriority, RandomStream);
-	TArray<int32> ClusteredResourceRank;
-	ClusteredResourceRank.SetNum(ClusteredResourceClasses.Num());
-	for (int32 Rank = 0; Rank < ClusteredResourcePriority.Num(); ++Rank)
-	{
-		ClusteredResourceRank[ClusteredResourcePriority[Rank]] = Rank;
-	}
-
-	TArray<int32> MultiNodeComponentResource;
-	MultiNodeComponentResource.Init(INDEX_NONE, MultiNodeComponents.Num());
-	TArray<int32> RemainingClusteredCapacity = ClusteredResourceCounts;
-	TSet<FString> FailedReservationStates;
-	TFunction<bool(int32)> AssignMultiNodeComponents;
-	AssignMultiNodeComponents = [&](const int32 AssignmentIndex)
-	{
-		if (AssignmentIndex == MultiNodeComponents.Num())
-		{
-			return true;
-		}
-
-		FString StateKey = FString::FromInt(AssignmentIndex);
-		for (const int32 Capacity : RemainingClusteredCapacity)
-		{
-			StateKey += FString::Printf(TEXT(":%d"), Capacity);
-		}
-		if (FailedReservationStates.Contains(StateKey))
-		{
-			return false;
-		}
-
-		const int32 ComponentSize = DestinationComponents[MultiNodeComponents[AssignmentIndex]].Num();
-		TArray<int32> Candidates;
-		for (int32 ResourceIndex = 0; ResourceIndex < RemainingClusteredCapacity.Num(); ++ResourceIndex)
-		{
-			if (RemainingClusteredCapacity[ResourceIndex] >= ComponentSize)
-			{
-				Candidates.Add(ResourceIndex);
-			}
-		}
-		Candidates.Sort([&RemainingClusteredCapacity, &ClusteredResourceRank, ComponentSize](const int32 Left, const int32 Right)
-		{
-			const int32 LeftRemainder = RemainingClusteredCapacity[Left] - ComponentSize;
-			const int32 RightRemainder = RemainingClusteredCapacity[Right] - ComponentSize;
-			return LeftRemainder != RightRemainder
-				? LeftRemainder < RightRemainder
-				: ClusteredResourceRank[Left] < ClusteredResourceRank[Right];
-		});
-
-		for (const int32 ResourceIndex : Candidates)
-		{
-			MultiNodeComponentResource[AssignmentIndex] = ResourceIndex;
-			RemainingClusteredCapacity[ResourceIndex] -= ComponentSize;
-			if (AssignMultiNodeComponents(AssignmentIndex + 1))
-			{
-				return true;
-			}
-			RemainingClusteredCapacity[ResourceIndex] += ComponentSize;
-			MultiNodeComponentResource[AssignmentIndex] = INDEX_NONE;
-		}
-
-		FailedReservationStates.Add(MoveTemp(StateKey));
-		return false;
-	};
-
-	if (!AssignMultiNodeComponents(0))
-	{
-		UE_LOG(LogTemp, Error,
-			TEXT("ClusteredNodes planning conflict: multi-node cluster sites cannot fit within clustered resource inventories clusterSites=%d clusterDestinations=%d"),
-			MultiNodeComponents.Num(), ClusterDestinationCount);
-		PlannedLayout.Reset();
-		return;
-	}
-
-	TArray<TArray<int32>> ClusteredDestinationIndices;
-	ClusteredDestinationIndices.SetNum(ClusteredResourceClasses.Num());
-	for (int32 AssignmentIndex = 0; AssignmentIndex < MultiNodeComponents.Num(); ++AssignmentIndex)
-	{
-		ClusteredDestinationIndices[MultiNodeComponentResource[AssignmentIndex]].Append(
-			DestinationComponents[MultiNodeComponents[AssignmentIndex]]);
-	}
-
-	ShuffleArray(SingletonComponents, RandomStream);
-	int32 NextSingleton = 0;
-	for (int32 ResourceIndex = 0; ResourceIndex < ClusteredResourceClasses.Num(); ++ResourceIndex)
-	{
-		while (ClusteredDestinationIndices[ResourceIndex].Num() < ClusteredResourceCounts[ResourceIndex])
-		{
-			if (!SingletonComponents.IsValidIndex(NextSingleton))
-			{
-				UE_LOG(LogTemp, Error, TEXT("ClusteredNodes planning conflict: insufficient singleton capacity while filling clustered resources"));
-				PlannedLayout.Reset();
-				return;
-			}
-			ClusteredDestinationIndices[ResourceIndex].Append(DestinationComponents[SingletonComponents[NextSingleton++]]);
-		}
-	}
-
-	for (int32 ResourceIndex = 0; ResourceIndex < ClusteredResourceClasses.Num(); ++ResourceIndex)
-	{
-		const FName ResourceClass = ClusteredResourceClasses[ResourceIndex];
-		TArray<FClusteredNodeData> ResourceSources;
-		for (const FClusteredNodeData& Source : SortedClusteredSources)
-		{
-			if (Source.ResourceClass == ResourceClass)
-			{
-				ResourceSources.Add(Source);
-			}
-		}
-		ShuffleArray(ResourceSources, RandomStream);
-
-		TArray<int32> SelectedDestinationIndices = ClusteredDestinationIndices[ResourceIndex];
-		SelectedDestinationIndices.Sort([&Destinations](const int32 Left, const int32 Right)
-		{
-			return IsDestinationLess(Destinations[Left], Destinations[Right]);
-		});
-		ShuffleArray(SelectedDestinationIndices, RandomStream);
-		for (int32 Index = 0; Index < ResourceSources.Num(); ++Index)
-		{
-			PlannedLayout.Add(MakeAssignment(ResourceSources[Index], Destinations[SelectedDestinationIndices[Index]]));
-		}
-	}
-
-	TArray<int32> AvailableDestinationIndices;
-	for (; NextSingleton < SingletonComponents.Num(); ++NextSingleton)
-	{
-		AvailableDestinationIndices.Append(DestinationComponents[SingletonComponents[NextSingleton]]);
-	}
-	AvailableDestinationIndices.Sort();
-
-	if (NonClusteredNodes.Num() != AvailableDestinationIndices.Num())
-	{
-		UE_LOG(
-			LogTemp,
-			Error,
-			TEXT("ClusteredNodes planned layout inventory mismatch: %d non-clustered sources, %d destinations"),
-			NonClusteredNodes.Num(),
-			AvailableDestinationIndices.Num()
-		);
-		PlannedLayout.Reset();
-		return;
-	}
-
-	TArray<FName> NonClusteredResourceClasses;
-	for (const FClusteredNodeData& Source : NonClusteredNodes)
-	{
-		NonClusteredResourceClasses.AddUnique(Source.ResourceClass);
-	}
-	NonClusteredResourceClasses.Sort([](const FName Left, const FName Right)
-	{
-		return Left.ToString() < Right.ToString();
-	});
-
-	const int32 NonClusteredDestinationCount = AvailableDestinationIndices.Num();
-	const int32 NonClusteredResourceCount = NonClusteredResourceClasses.Num();
-	TArray<TArray<int32>> NonClusteredAdjacency;
-	NonClusteredAdjacency.SetNum(NonClusteredDestinationCount);
-	for (int32 LeftIndex = 0; LeftIndex < NonClusteredDestinationCount; ++LeftIndex)
-	{
-		for (int32 RightIndex = LeftIndex + 1; RightIndex < NonClusteredDestinationCount; ++RightIndex)
-		{
-			if (FVector::DistSquared(
-				Destinations[AvailableDestinationIndices[LeftIndex]].Location,
-				Destinations[AvailableDestinationIndices[RightIndex]].Location)
-				<= FMath::Square(ClusterGroupingRadius))
-			{
-				NonClusteredAdjacency[LeftIndex].Add(RightIndex);
-				NonClusteredAdjacency[RightIndex].Add(LeftIndex);
-			}
-		}
-	}
-
-	TArray<int32> RemainingResourceCounts;
-	RemainingResourceCounts.Init(0, NonClusteredResourceCount);
-	for (const FClusteredNodeData& Source : NonClusteredNodes)
-	{
-		RemainingResourceCounts[NonClusteredResourceClasses.IndexOfByKey(Source.ResourceClass)]++;
-	}
-
-	TArray<int32> VertexPriority;
-	for (int32 Index = 0; Index < NonClusteredDestinationCount; ++Index)
-	{
-		VertexPriority.Add(Index);
-	}
-	ShuffleArray(VertexPriority, RandomStream);
-	TArray<int32> VertexRank;
-	VertexRank.SetNum(NonClusteredDestinationCount);
-	for (int32 Rank = 0; Rank < VertexPriority.Num(); ++Rank)
-	{
-		VertexRank[VertexPriority[Rank]] = Rank;
-	}
-
-	TArray<int32> ResourcePriority;
-	for (int32 Index = 0; Index < NonClusteredResourceCount; ++Index)
-	{
-		ResourcePriority.Add(Index);
-	}
-	ShuffleArray(ResourcePriority, RandomStream);
-	TArray<int32> ResourceRank;
-	ResourceRank.SetNum(NonClusteredResourceCount);
-	for (int32 Rank = 0; Rank < ResourcePriority.Num(); ++Rank)
-	{
-		ResourceRank[ResourcePriority[Rank]] = Rank;
-	}
-
-	TArray<int32> DestinationResourceAssignments;
-	DestinationResourceAssignments.Init(INDEX_NONE, NonClusteredDestinationCount);
-	auto CanAssignResource = [&NonClusteredAdjacency, &DestinationResourceAssignments](const int32 Vertex, const int32 ResourceIndex)
-	{
-		for (const int32 Neighbor : NonClusteredAdjacency[Vertex])
-		{
-			if (DestinationResourceAssignments[Neighbor] == ResourceIndex)
-			{
-				return false;
-			}
-		}
-		return true;
-	};
-
-	TFunction<bool(int32)> AssignNonClusteredResources;
-	AssignNonClusteredResources = [&](const int32 AssignedCount)
-	{
-		if (AssignedCount == NonClusteredDestinationCount)
-		{
-			return true;
-		}
-
-		int32 SelectedVertex = INDEX_NONE;
-		int32 FewestOptions = MAX_int32;
-		int32 HighestDegree = INDEX_NONE;
-		for (int32 Vertex = 0; Vertex < NonClusteredDestinationCount; ++Vertex)
-		{
-			if (DestinationResourceAssignments[Vertex] != INDEX_NONE)
-			{
-				continue;
-			}
-			int32 OptionCount = 0;
-			for (int32 ResourceIndex = 0; ResourceIndex < NonClusteredResourceCount; ++ResourceIndex)
-			{
-				OptionCount += RemainingResourceCounts[ResourceIndex] > 0
-					&& CanAssignResource(Vertex, ResourceIndex);
-			}
-			const int32 Degree = NonClusteredAdjacency[Vertex].Num();
-			if (OptionCount < FewestOptions
-				|| (OptionCount == FewestOptions && Degree > HighestDegree)
-				|| (OptionCount == FewestOptions && Degree == HighestDegree
-					&& (SelectedVertex == INDEX_NONE || VertexRank[Vertex] < VertexRank[SelectedVertex])))
-			{
-				SelectedVertex = Vertex;
-				FewestOptions = OptionCount;
-				HighestDegree = Degree;
-			}
-		}
-
-		if (SelectedVertex == INDEX_NONE || FewestOptions == 0)
-		{
-			return false;
-		}
-
-		TArray<int32> CandidateResources;
-		for (int32 ResourceIndex = 0; ResourceIndex < NonClusteredResourceCount; ++ResourceIndex)
-		{
-			if (RemainingResourceCounts[ResourceIndex] > 0 && CanAssignResource(SelectedVertex, ResourceIndex))
-			{
-				CandidateResources.Add(ResourceIndex);
-			}
-		}
-		CandidateResources.Sort([&RemainingResourceCounts, &ResourceRank](const int32 Left, const int32 Right)
-		{
-			return RemainingResourceCounts[Left] != RemainingResourceCounts[Right]
-				? RemainingResourceCounts[Left] > RemainingResourceCounts[Right]
-				: ResourceRank[Left] < ResourceRank[Right];
-		});
-
-		for (const int32 ResourceIndex : CandidateResources)
-		{
-			DestinationResourceAssignments[SelectedVertex] = ResourceIndex;
-			--RemainingResourceCounts[ResourceIndex];
-
-			bool bCapacityValid = true;
-			for (int32 CheckResource = 0; CheckResource < NonClusteredResourceCount && bCapacityValid; ++CheckResource)
-			{
-				int32 AvailableCapacity = 0;
-				for (int32 Vertex = 0; Vertex < NonClusteredDestinationCount; ++Vertex)
-				{
-					AvailableCapacity += DestinationResourceAssignments[Vertex] == INDEX_NONE
-						&& CanAssignResource(Vertex, CheckResource);
-				}
-				bCapacityValid = AvailableCapacity >= RemainingResourceCounts[CheckResource];
-			}
-
-			if (bCapacityValid && AssignNonClusteredResources(AssignedCount + 1))
-			{
-				return true;
-			}
-			++RemainingResourceCounts[ResourceIndex];
-			DestinationResourceAssignments[SelectedVertex] = INDEX_NONE;
-		}
-		return false;
-	};
-
-	if (!AssignNonClusteredResources(0))
-	{
-		UE_LOG(LogTemp, Error,
-			TEXT("ClusteredNodes planning conflict: 50m same-resource dispersion cannot allocate all non-clustered resources destinations=%d"),
-			NonClusteredDestinationCount);
-		PlannedLayout.Reset();
-		return;
-	}
-
-	for (int32 ResourceIndex = 0; ResourceIndex < NonClusteredResourceCount; ++ResourceIndex)
-	{
-		TArray<FClusteredNodeData> ResourceSources;
-		TArray<int32> ResourceDestinations;
-		for (const FClusteredNodeData& Source : NonClusteredNodes)
-		{
-			if (Source.ResourceClass == NonClusteredResourceClasses[ResourceIndex])
-			{
-				ResourceSources.Add(Source);
-			}
-		}
-		ResourceSources.Sort(IsNodeDataLess);
-		ShuffleArray(ResourceSources, RandomStream);
-		for (int32 Vertex = 0; Vertex < NonClusteredDestinationCount; ++Vertex)
-		{
-			if (DestinationResourceAssignments[Vertex] == ResourceIndex)
-			{
-				ResourceDestinations.Add(AvailableDestinationIndices[Vertex]);
-			}
-		}
-		ResourceDestinations.Sort([&Destinations](const int32 Left, const int32 Right)
-		{
-			return IsDestinationLess(Destinations[Left], Destinations[Right]);
-		});
-		ShuffleArray(ResourceDestinations, RandomStream);
-		if (ResourceSources.Num() != ResourceDestinations.Num())
-		{
-			UE_LOG(LogTemp, Error,
-				TEXT("ClusteredNodes planning conflict: non-clustered dispersion inventory mismatch resource=%s sources=%d destinations=%d"),
-				*NonClusteredResourceClasses[ResourceIndex].ToString(), ResourceSources.Num(), ResourceDestinations.Num());
-			PlannedLayout.Reset();
-			return;
-		}
-		for (int32 Index = 0; Index < ResourceSources.Num(); ++Index)
-		{
-			PlannedLayout.Add(MakeAssignment(ResourceSources[Index], Destinations[ResourceDestinations[Index]]));
-		}
-	}
-
-	for (int32 LeftIndex = 0; LeftIndex < PlannedLayout.Num(); ++LeftIndex)
-	{
-		if (!IsClusteredResource(PlannedLayout[LeftIndex].ResourceClass))
-		{
-			continue;
-		}
-		for (int32 RightIndex = 0; RightIndex < PlannedLayout.Num(); ++RightIndex)
-		{
-			if (PlannedLayout[LeftIndex].ResourceClass != PlannedLayout[RightIndex].ResourceClass
-				&& FVector::DistSquared(PlannedLayout[LeftIndex].DestinationLocation, PlannedLayout[RightIndex].DestinationLocation)
-					<= FMath::Square(ClusterGroupingRadius))
-			{
-				UE_LOG(LogTemp, Error,
-					TEXT("ClusteredNodes planning conflict: exclusion violated resource=%s location=%s conflictingResource=%s conflictingLocation=%s"),
-					*PlannedLayout[LeftIndex].ResourceClass.ToString(), *PlannedLayout[LeftIndex].DestinationLocation.ToCompactString(),
-					*PlannedLayout[RightIndex].ResourceClass.ToString(), *PlannedLayout[RightIndex].DestinationLocation.ToCompactString());
-				PlannedLayout.Reset();
-				return;
-			}
-		}
-	}
-
-	for (int32 LeftIndex = 0; LeftIndex < PlannedLayout.Num(); ++LeftIndex)
-	{
-		if (IsClusteredResource(PlannedLayout[LeftIndex].ResourceClass))
-		{
-			continue;
-		}
-		for (int32 RightIndex = LeftIndex + 1; RightIndex < PlannedLayout.Num(); ++RightIndex)
-		{
-			if (PlannedLayout[LeftIndex].ResourceClass == PlannedLayout[RightIndex].ResourceClass
-				&& FVector::DistSquared(PlannedLayout[LeftIndex].DestinationLocation, PlannedLayout[RightIndex].DestinationLocation)
-					<= FMath::Square(ClusterGroupingRadius))
-			{
-				UE_LOG(LogTemp, Error,
-					TEXT("ClusteredNodes planning conflict: non-clustered dispersion violated resource=%s location=%s conflictingLocation=%s"),
-					*PlannedLayout[LeftIndex].ResourceClass.ToString(),
-					*PlannedLayout[LeftIndex].DestinationLocation.ToCompactString(),
-					*PlannedLayout[RightIndex].DestinationLocation.ToCompactString());
-				PlannedLayout.Reset();
-				return;
-			}
-		}
-	}
-
-	TSet<int32> ClusterSiteDestinationIndices;
-	for (const int32 ComponentIndex : MultiNodeComponents)
-	{
-		for (const int32 DestinationIndex : DestinationComponents[ComponentIndex])
-		{
-			ClusterSiteDestinationIndices.Add(DestinationIndex);
-		}
-	}
-	int32 RareAssignmentsInClusterSites = 0;
-	for (const FClusteredNodePlannedAssignment& Assignment : PlannedLayout)
-	{
-		if (IsClusteredResource(Assignment.ResourceClass))
-		{
-			continue;
-		}
-		for (const int32 DestinationIndex : ClusterSiteDestinationIndices)
-		{
-			if (Destinations[DestinationIndex].Location.Equals(Assignment.DestinationLocation, KINDA_SMALL_NUMBER))
-			{
-				++RareAssignmentsInClusterSites;
-				UE_LOG(LogTemp, Error,
-					TEXT("ClusteredNodes planning conflict: non-clustered resource=%s assigned inside multi-node cluster site location=%s"),
-					*Assignment.ResourceClass.ToString(), *Assignment.DestinationLocation.ToCompactString());
-				break;
-			}
-		}
-	}
-	if (RareAssignmentsInClusterSites != 0)
-	{
-		PlannedLayout.Reset();
-		return;
-	}
-
+	PlannedLayout = MoveTemp(PlanResult.PlannedLayout);
 	UE_LOG(LogTemp, Warning,
-		TEXT("ClusteredNodes cluster exclusion validated: radius=5000 components=%d assignments=%d"),
-		DestinationComponents.Num(), PlannedLayout.Num());
+		TEXT("ClusteredNodes cluster exclusion validated: radius=%.0f components=%d assignments=%d"),
+		PlanSettings.ClusterGroupingRadius, PlanResult.DestinationComponentCount, PlannedLayout.Num());
 	UE_LOG(LogTemp, Warning,
-		TEXT("ClusteredNodes non-clustered dispersion validated: radius=5000 resources=%d assignments=%d"),
-		NonClusteredResourceCount, NonClusteredDestinationCount);
+		TEXT("ClusteredNodes non-clustered dispersion validated: targetRadius=%.0f effectiveRadius=%.0f resources=%d assignments=%d"),
+		PlanSettings.NonClusteredDispersionRadius, PlanResult.EffectiveNonClusteredDispersionRadius,
+		PlanResult.NonClusteredResourceCount, PlanResult.NonClusteredDestinationCount);
 	UE_LOG(LogTemp, Warning,
-		TEXT("ClusteredNodes cluster-site reservation validated: clusterSites=%d clusterDestinations=%d singletonDestinations=%d rareAssignmentsInClusterSites=%d"),
-		MultiNodeComponents.Num(), ClusterDestinationCount, SingletonComponents.Num(), RareAssignmentsInClusterSites);
-
+		TEXT("ClusteredNodes cluster-site reservation validated: clusterSites=%d clusterDestinations=%d singletonDestinations=%d"),
+		PlanResult.MultiNodeComponentCount, PlanResult.ClusterDestinationCount, PlanResult.SingletonComponentCount);
 }
 
 bool AClusteredNodesSubsystem::ApplyPlannedLayout(
@@ -1141,7 +975,6 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		return false;
 	}
 
-	constexpr int32 ExpectedNodeCount = 459;
 	constexpr double LocationTolerance = 1.0;
 	constexpr double RotationTolerance = 0.01;
 
@@ -1193,19 +1026,22 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 	}
 	EligibleActors.Sort([](const AFGResourceNode& Left, const AFGResourceNode& Right)
 	{
-		return IsResourceNodeActorLess(Left, Right);
+		return ClusteredNodesSubsystemInternal::IsResourceNodeActorLess(Left, Right);
 	});
 
-	if (PlannedLayout.Num() != ExpectedNodeCount || EligibleActors.Num() != ExpectedNodeCount)
+	const int32 ExpectedNodeCount = EligibleActors.Num();
+	if (ExpectedNodeCount == 0 || PlannedLayout.Num() != ExpectedNodeCount)
 	{
 		UE_LOG(LogTemp, Error,
-			TEXT("ClusteredNodes assignment aborted: expected=459 nodes=%d assignments=%d"),
-			EligibleActors.Num(), PlannedLayout.Num());
+			TEXT("ClusteredNodes assignment aborted: expected=%d nodes=%d assignments=%d"),
+			ExpectedNodeCount, EligibleActors.Num(), PlannedLayout.Num());
 		return false;
 	}
 
 	TMap<FName, TSubclassOf<UFGResourceDescriptor>> ResourceClasses;
 	TMap<FString, int32> BaselinePurityCounts;
+	TMap<FSoftObjectPath, AFGResourceNode*> EligibleActorsByPath;
+	EligibleActorsByPath.Reserve(ExpectedNodeCount);
 	auto MakeResourcePurityKey = [](const FName ResourceClass, const EResourcePurity Purity)
 	{
 		return FString::Printf(TEXT("%s|%u"), *ResourceClass.ToString(), static_cast<uint8>(Purity));
@@ -1215,23 +1051,12 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		ResourceClasses.FindOrAdd(Actor->GetResourceClass()->GetFName()) = Actor->GetResourceClass();
 		BaselinePurityCounts.FindOrAdd(MakeResourcePurityKey(
 			Actor->GetResourceClass()->GetFName(), Actor->GetResourcePurity()))++;
+		EligibleActorsByPath.Add(FSoftObjectPath(Actor), Actor);
 	}
 
 	TArray<FClusteredNodePlannedAssignment> SortedAssignments = PlannedLayout;
-	SortedAssignments.Sort(IsPlannedAssignmentLess);
-	for (int32 AssignmentIndex = 1; AssignmentIndex < SortedAssignments.Num(); ++AssignmentIndex)
-	{
-		const FClusteredNodePlannedAssignment& Previous = SortedAssignments[AssignmentIndex - 1];
-		const FClusteredNodePlannedAssignment& Current = SortedAssignments[AssignmentIndex];
-		if (Previous.DestinationLocation.Equals(Current.DestinationLocation, LocationTolerance)
-			&& Previous.DestinationRotation.Equals(Current.DestinationRotation, RotationTolerance))
-		{
-			UE_LOG(LogTemp, Error,
-				TEXT("ClusteredNodes assignment aborted: duplicate destination location=%s rotation=%s"),
-				*Current.DestinationLocation.ToCompactString(), *Current.DestinationRotation.ToCompactString());
-			return false;
-		}
-	}
+	SortedAssignments.Sort(ClusteredNodesSubsystemInternal::IsPlannedAssignmentLess);
+
 	struct FValidatedAssignment
 	{
 		AFGResourceNode* DestinationNode = nullptr;
@@ -1241,6 +1066,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 	};
 
 	TSet<AFGResourceNode*> UsedDestinationNodes;
+	UsedDestinationNodes.Reserve(ExpectedNodeCount);
 	TArray<FValidatedAssignment> ValidatedAssignments;
 	ValidatedAssignments.Reserve(ExpectedNodeCount);
 
@@ -1256,30 +1082,41 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 			return false;
 		}
 
-		AFGResourceNode* DestinationNode = nullptr;
-		for (AFGResourceNode* Candidate : EligibleActors)
+		if (Assignment.DestinationNodePath.IsNull())
 		{
-			if (!UsedDestinationNodes.Contains(Candidate)
-				&& Candidate->GetActorLocation().Equals(Assignment.DestinationLocation, LocationTolerance)
-				&& Candidate->GetActorRotation().Equals(Assignment.DestinationRotation, RotationTolerance))
-			{
-				if (DestinationNode)
-				{
-					UE_LOG(LogTemp, Error,
-						TEXT("ClusteredNodes assignment aborted: destination maps to multiple nodes location=%s rotation=%s"),
-						*Assignment.DestinationLocation.ToCompactString(), *Assignment.DestinationRotation.ToCompactString());
-					return false;
-				}
-				DestinationNode = Candidate;
-			}
+			UE_LOG(LogTemp, Error,
+				TEXT("ClusteredNodes assignment aborted: missing DestinationNodePath at location=%s resource=%s"),
+				*Assignment.DestinationLocation.ToCompactString(), *Assignment.ResourceClass.ToString());
+			return false;
 		}
 
+		AFGResourceNode* const* FoundNode = EligibleActorsByPath.Find(Assignment.DestinationNodePath);
+		AFGResourceNode* DestinationNode = FoundNode ? *FoundNode : nullptr;
 		if (!DestinationNode)
 		{
 			UE_LOG(LogTemp, Error,
-				TEXT("ClusteredNodes assignment aborted: no node at destination=%s rotation=%s resource=%s purity=%d"),
-				*Assignment.DestinationLocation.ToCompactString(), *Assignment.DestinationRotation.ToCompactString(),
+				TEXT("ClusteredNodes assignment aborted: no eligible node for path=%s location=%s resource=%s purity=%d"),
+				*Assignment.DestinationNodePath.ToString(), *Assignment.DestinationLocation.ToCompactString(),
 				*Assignment.ResourceClass.ToString(), static_cast<uint8>(Assignment.Purity.GetValue()));
+			return false;
+		}
+
+		if (UsedDestinationNodes.Contains(DestinationNode))
+		{
+			UE_LOG(LogTemp, Error,
+				TEXT("ClusteredNodes assignment aborted: duplicate destination path=%s location=%s"),
+				*Assignment.DestinationNodePath.ToString(), *Assignment.DestinationLocation.ToCompactString());
+			return false;
+		}
+
+		if (!DestinationNode->GetActorLocation().Equals(Assignment.DestinationLocation, LocationTolerance)
+			|| !DestinationNode->GetActorRotation().Equals(Assignment.DestinationRotation, RotationTolerance))
+		{
+			UE_LOG(LogTemp, Error,
+				TEXT("ClusteredNodes assignment aborted: node transform drifted for path=%s expectedLocation=%s actualLocation=%s"),
+				*Assignment.DestinationNodePath.ToString(),
+				*Assignment.DestinationLocation.ToCompactString(),
+				*DestinationNode->GetActorLocation().ToCompactString());
 			return false;
 		}
 
@@ -1299,30 +1136,43 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		return false;
 	}
 
+	const FIntProperty* ResourcesLeftProperty = bUpdateLinkedDeposits
+		? FindFProperty<FIntProperty>(AFGResourceNode::StaticClass(), TEXT("mResourcesLeft"))
+		: nullptr;
+	const FBoolProperty* DepositEmptiedProperty = bUpdateLinkedDeposits
+		? FindFProperty<FBoolProperty>(AFGResourceDeposit::StaticClass(), TEXT("mIsEmptied"))
+		: nullptr;
+	const FIntProperty* DepositTableIndexProperty = bUpdateLinkedDeposits
+		? FindFProperty<FIntProperty>(AFGResourceDeposit::StaticClass(), TEXT("mResourceDepositTableIndex"))
+		: nullptr;
+
 	// All mutation paths below are void APIs. Verify their required local visual/replication hooks
-	// before changing the first node so a missing hook cannot create a partially applied layout.
+	// and capture pre-mutation snapshots before changing the first node so any verification failure
+	// can cleanly roll back without leaving a partially applied layout.
+	bool bHasCompatibleLinkedDeposits = false;
 	for (const FValidatedAssignment& Validated : ValidatedAssignments)
 	{
-		if (!Validated.DestinationNode->FindFunction(TEXT("OnRep_ResourceClassOverride")))
+		if (!ClusteredNodesSubsystemInternal::FindZeroParamFunction(Validated.DestinationNode, TEXT("OnRep_ResourceClassOverride")))
 		{
 			UE_LOG(LogTemp, Error,
-				TEXT("ClusteredNodes assignment aborted: node=%s is missing OnRep_ResourceClassOverride"),
+				TEXT("ClusteredNodes assignment aborted: node=%s is missing zero-param OnRep_ResourceClassOverride"),
 				*Validated.DestinationNode->GetPathName());
 			return false;
 		}
 
-		if (bUpdateLinkedDeposits)
+		if (bUpdateLinkedDeposits && CanDepositUseResource(Validated.PlannedResourceClass))
 		{
 			TArray<AFGResourceDeposit*> NodeDeposits;
 			LinkedDepositsByNode.MultiFind(Validated.DestinationNode, NodeDeposits);
 			for (AFGResourceDeposit* Deposit : NodeDeposits)
 			{
+				bHasCompatibleLinkedDeposits = true;
 				if (!IsValid(Deposit)
-					|| !Deposit->FindFunction(TEXT("OnRep_ResourceDepositTableIndex"))
-					|| !Deposit->FindFunction(TEXT("OnRep_ResourceClassOverride")))
+					|| !ClusteredNodesSubsystemInternal::FindZeroParamFunction(Deposit, TEXT("OnRep_ResourceDepositTableIndex"))
+					|| !ClusteredNodesSubsystemInternal::FindZeroParamFunction(Deposit, TEXT("OnRep_ResourceClassOverride")))
 				{
 					UE_LOG(LogTemp, Error,
-						TEXT("ClusteredNodes assignment aborted: linked deposit=%s node=%s lacks a required refresh path"),
+						TEXT("ClusteredNodes assignment aborted: linked deposit=%s node=%s lacks a required zero-param refresh path"),
 						Deposit ? *Deposit->GetPathName() : TEXT("null"),
 						*Validated.DestinationNode->GetPathName());
 					return false;
@@ -1331,28 +1181,154 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		}
 	}
 
-	UE_LOG(LogTemp, Warning, TEXT("ClusteredNodes assignment validated: nodes=459 assignments=459"));
+	if (bUpdateLinkedDeposits && bHasCompatibleLinkedDeposits
+		&& (!ResourcesLeftProperty || !DepositEmptiedProperty || !DepositTableIndexProperty))
+	{
+		UE_LOG(LogTemp, Error,
+			TEXT("ClusteredNodes assignment aborted: required deposit reflection properties missing (mResourcesLeft=%s mIsEmptied=%s mResourceDepositTableIndex=%s)"),
+			ResourcesLeftProperty ? TEXT("valid") : TEXT("missing"),
+			DepositEmptiedProperty ? TEXT("valid") : TEXT("missing"),
+			DepositTableIndexProperty ? TEXT("valid") : TEXT("missing"));
+		return false;
+	}
+
+	struct FNodeRollbackSnapshot
+	{
+		AFGResourceNode* Node = nullptr;
+		TSubclassOf<UFGResourceDescriptor> PreviousResourceClassOverride;
+		EResourcePurity PreviousPurityOverride = EResourcePurity::RP_MAX;
+	};
+
+	struct FDepositRollbackSnapshot
+	{
+		AFGResourceDeposit* Deposit = nullptr;
+		TSubclassOf<UFGResourceDescriptor> PreviousOverrideResourceClass;
+		TSubclassOf<UFGResourceDescriptor> PreviousResourceClassOverride;
+		int32 PreviousDepositTableIndex = INDEX_NONE;
+		int32 PreviousResourcesLeft = 0;
+		bool bPreviousIsEmptied = false;
+	};
+
+	TArray<FNodeRollbackSnapshot> NodeSnapshots;
+	NodeSnapshots.Reserve(ExpectedNodeCount);
+	TArray<FDepositRollbackSnapshot> DepositSnapshots;
+	TArray<AFGResourceDeposit*> LinkedDepositsToDestroyAfterCommit;
+
+	for (const FValidatedAssignment& Validated : ValidatedAssignments)
+	{
+		FNodeRollbackSnapshot& NodeSnapshot = NodeSnapshots.AddDefaulted_GetRef();
+		NodeSnapshot.Node = Validated.DestinationNode;
+		NodeSnapshot.PreviousResourceClassOverride = Validated.DestinationNode->GetResourceClassOverride();
+		EResourcePurity PreviousPurityOverride = EResourcePurity::RP_MAX;
+		if (!ClusteredNodesSubsystemInternal::TryReadPurityOverride(Validated.DestinationNode, PreviousPurityOverride))
+		{
+			PreviousPurityOverride = Validated.DestinationNode->GetResourcePurity();
+		}
+		NodeSnapshot.PreviousPurityOverride = PreviousPurityOverride;
+
+		if (bUpdateLinkedDeposits)
+		{
+			TArray<AFGResourceDeposit*> NodeDeposits;
+			LinkedDepositsByNode.MultiFind(Validated.DestinationNode, NodeDeposits);
+			if (CanDepositUseResource(Validated.PlannedResourceClass))
+			{
+				for (AFGResourceDeposit* Deposit : NodeDeposits)
+				{
+					FDepositRollbackSnapshot& DepositSnapshot = DepositSnapshots.AddDefaulted_GetRef();
+					DepositSnapshot.Deposit = Deposit;
+					DepositSnapshot.PreviousOverrideResourceClass = Deposit->mOverrideResourceClass;
+					DepositSnapshot.PreviousResourceClassOverride = Deposit->GetResourceClassOverride();
+					DepositSnapshot.PreviousDepositTableIndex =
+						DepositTableIndexProperty->GetPropertyValue_InContainer(Deposit);
+					DepositSnapshot.PreviousResourcesLeft =
+						ResourcesLeftProperty->GetPropertyValue_InContainer(Deposit);
+					DepositSnapshot.bPreviousIsEmptied =
+						DepositEmptiedProperty->GetPropertyValue_InContainer(Deposit);
+				}
+			}
+			else
+			{
+				for (AFGResourceDeposit* Deposit : NodeDeposits)
+				{
+					if (IsValid(Deposit))
+					{
+						LinkedDepositsToDestroyAfterCommit.AddUnique(Deposit);
+					}
+				}
+			}
+		}
+	}
+
+	auto RollbackAppliedMutations = [&NodeSnapshots, &DepositSnapshots, ResourcesLeftProperty, DepositEmptiedProperty, DepositTableIndexProperty]()
+	{
+		for (const FNodeRollbackSnapshot& Snapshot : NodeSnapshots)
+		{
+			if (!IsValid(Snapshot.Node))
+			{
+				continue;
+			}
+			Snapshot.Node->SetResourceClassOverride(Snapshot.PreviousResourceClassOverride);
+			Snapshot.Node->SetResourcePurityOverride(Snapshot.PreviousPurityOverride);
+			if (UFunction* RepNotify = ClusteredNodesSubsystemInternal::FindZeroParamFunction(Snapshot.Node, TEXT("OnRep_ResourceClassOverride")))
+			{
+				Snapshot.Node->ProcessEvent(RepNotify, nullptr);
+			}
+			Snapshot.Node->FlushNetDormancy();
+			Snapshot.Node->ForceNetUpdate();
+		}
+
+		for (const FDepositRollbackSnapshot& Snapshot : DepositSnapshots)
+		{
+			if (!IsValid(Snapshot.Deposit))
+			{
+				continue;
+			}
+			Snapshot.Deposit->SetOverrideResourceClass(Snapshot.PreviousOverrideResourceClass);
+			if (DepositTableIndexProperty)
+			{
+				DepositTableIndexProperty->SetPropertyValue_InContainer(
+					Snapshot.Deposit, Snapshot.PreviousDepositTableIndex);
+			}
+			Snapshot.Deposit->SetResourceClassOverride(Snapshot.PreviousResourceClassOverride);
+			if (UFunction* TableRepNotify = ClusteredNodesSubsystemInternal::FindZeroParamFunction(Snapshot.Deposit, TEXT("OnRep_ResourceDepositTableIndex")))
+			{
+				Snapshot.Deposit->ProcessEvent(TableRepNotify, nullptr);
+			}
+			if (UFunction* ClassRepNotify = ClusteredNodesSubsystemInternal::FindZeroParamFunction(Snapshot.Deposit, TEXT("OnRep_ResourceClassOverride")))
+			{
+				Snapshot.Deposit->ProcessEvent(ClassRepNotify, nullptr);
+			}
+			if (ResourcesLeftProperty)
+			{
+				ResourcesLeftProperty->SetPropertyValue_InContainer(Snapshot.Deposit, Snapshot.PreviousResourcesLeft);
+			}
+			if (DepositEmptiedProperty)
+			{
+				DepositEmptiedProperty->SetPropertyValue_InContainer(Snapshot.Deposit, Snapshot.bPreviousIsEmptied);
+			}
+			Snapshot.Deposit->FlushNetDormancy();
+			Snapshot.Deposit->ForceNetUpdate();
+		}
+	};
+
+	UE_LOG(LogTemp, Warning, TEXT("ClusteredNodes assignment validated: nodes=%d assignments=%d"),
+		ExpectedNodeCount, ValidatedAssignments.Num());
 
 	int32 SuccessfulAssignments = 0;
 	int32 FailedAssignments = 0;
 	int32 LocalResourceRepNotifyFailures = 0;
 	int32 LinkedDepositCount = 0;
 	int32 LinkedDepositsResourceUpdated = 0;
+	int32 LinkedDepositsScheduledForRemoval = 0;
 	int32 LinkedDepositFailures = 0;
 	TMap<FName, int32> AppliedCountsByResource;
-	const FIntProperty* ResourcesLeftProperty = bUpdateLinkedDeposits
-		? FindFProperty<FIntProperty>(AFGResourceNode::StaticClass(), TEXT("mResourcesLeft"))
-		: nullptr;
-	const FBoolProperty* DepositEmptiedProperty = bUpdateLinkedDeposits
-		? FindFProperty<FBoolProperty>(AFGResourceDeposit::StaticClass(), TEXT("mIsEmptied"))
-		: nullptr;
 
 	for (FValidatedAssignment& Validated : ValidatedAssignments)
 	{
 		AFGResourceNode* DestinationNode = Validated.DestinationNode;
 		DestinationNode->SetResourceClassOverride(Validated.PlannedResourceClass);
 		DestinationNode->SetResourcePurityOverride(Validated.Assignment.Purity.GetValue());
-		UFunction* ResourceClassRepNotify = DestinationNode->FindFunction(TEXT("OnRep_ResourceClassOverride"));
+		UFunction* ResourceClassRepNotify = ClusteredNodesSubsystemInternal::FindZeroParamFunction(DestinationNode, TEXT("OnRep_ResourceClassOverride"));
 		if (ResourceClassRepNotify)
 		{
 			DestinationNode->ProcessEvent(ResourceClassRepNotify, nullptr);
@@ -1361,10 +1337,12 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		{
 			++LocalResourceRepNotifyFailures;
 			UE_LOG(LogTemp, Error,
-				TEXT("ClusteredNodes local resource RepNotify failed: node=%s class=%s resource=%s reason=function not found"),
+				TEXT("ClusteredNodes local resource RepNotify failed: node=%s class=%s resource=%s reason=zero-param function not found"),
 				*DestinationNode->GetPathName(), *DestinationNode->GetClass()->GetPathName(),
 				*Validated.Assignment.ResourceClass.ToString());
 		}
+		DestinationNode->FlushNetDormancy();
+		DestinationNode->ForceNetUpdate();
 
 		const bool bAssignmentSucceeded =
 			DestinationNode->GetResourceClass() == Validated.PlannedResourceClass
@@ -1390,55 +1368,20 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		{
 			TArray<AFGResourceDeposit*> NodeDeposits;
 			LinkedDepositsByNode.MultiFind(DestinationNode, NodeDeposits);
+			const bool bResourceSupportsDeposit = CanDepositUseResource(Validated.PlannedResourceClass);
 			for (AFGResourceDeposit* Deposit : NodeDeposits)
 			{
 				++LinkedDepositCount;
+				if (!bResourceSupportsDeposit)
+				{
+					++LinkedDepositsScheduledForRemoval;
+					continue;
+				}
+
 				const FName OriginalDepositResource = Deposit->GetResourceClass()
 					? Deposit->GetResourceClass()->GetFName()
 					: NAME_None;
-				const int32 ResourcesLeft = ResourcesLeftProperty
-					? ResourcesLeftProperty->GetPropertyValue_InContainer(Deposit)
-					: 0;
-				const bool bWasEmptied = DepositEmptiedProperty
-					? DepositEmptiedProperty->GetPropertyValue_InContainer(Deposit)
-					: Deposit->IsDepositEmpty();
-
-				Deposit->SetOverrideResourceClass(Validated.PlannedResourceClass);
-				Deposit->TrySetDesiredResourceType(Validated.PlannedResourceClass);
-				Deposit->SetupResourceInfo();
-				Deposit->SetResourceClassOverride(Validated.PlannedResourceClass);
-
-				bool bDepositRefreshSucceeded = true;
-				if (UFunction* DepositTableRepNotify = Deposit->FindFunction(TEXT("OnRep_ResourceDepositTableIndex")))
-				{
-					Deposit->ProcessEvent(DepositTableRepNotify, nullptr);
-				}
-				else
-				{
-					bDepositRefreshSucceeded = false;
-				}
-				if (UFunction* DepositResourceRepNotify = Deposit->FindFunction(TEXT("OnRep_ResourceClassOverride")))
-				{
-					Deposit->ProcessEvent(DepositResourceRepNotify, nullptr);
-				}
-				else
-				{
-					bDepositRefreshSucceeded = false;
-				}
-				if (ResourcesLeftProperty)
-				{
-					ResourcesLeftProperty->SetPropertyValue_InContainer(Deposit, ResourcesLeft);
-				}
-				if (DepositEmptiedProperty)
-				{
-					DepositEmptiedProperty->SetPropertyValue_InContainer(Deposit, bWasEmptied);
-				}
-				if (bWasEmptied)
-				{
-					Deposit->PlayDepletedEffect(Validated.PlannedResourceClass);
-				}
-
-				if (Deposit->GetResourceClass() == Validated.PlannedResourceClass && bDepositRefreshSucceeded)
+				if (SyncSolidLinkedDeposit(Deposit, Validated.PlannedResourceClass))
 				{
 					++LinkedDepositsResourceUpdated;
 				}
@@ -1446,14 +1389,13 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 				{
 					++LinkedDepositFailures;
 					UE_LOG(LogTemp, Error,
-						TEXT("ClusteredNodes linked deposit update failed: deposit=%s node=%s originalResource=%s desiredResource=%s effectiveResource=%s mResourcesLeft=%d mIsEmptied=%s refresh=%s"),
+						TEXT("ClusteredNodes linked deposit update failed: deposit=%s node=%s originalResource=%s desiredResource=%s effectiveResource=%s mResourcesLeft=%d mIsEmptied=%s"),
 						*Deposit->GetPathName(), *DestinationNode->GetPathName(),
 						*OriginalDepositResource.ToString(),
 						*Validated.Assignment.ResourceClass.ToString(),
 						Deposit->GetResourceClass() ? *Deposit->GetResourceClass()->GetName() : TEXT("null"),
-						ResourcesLeftProperty ? ResourcesLeftProperty->GetPropertyValue_InContainer(Deposit) : ResourcesLeft,
-						Deposit->IsDepositEmpty() ? TEXT("true") : TEXT("false"),
-						bDepositRefreshSucceeded ? TEXT("valid") : TEXT("missing RepNotify"));
+						ResourcesLeftProperty ? ResourcesLeftProperty->GetPropertyValue_InContainer(Deposit) : 0,
+						Deposit->IsDepositEmpty() ? TEXT("true") : TEXT("false"));
 				}
 			}
 		}
@@ -1462,13 +1404,13 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 	if (bUpdateLinkedDeposits)
 	{
 		UE_LOG(LogTemp, Warning,
-			TEXT("ClusteredNodes linked deposits updated: linked=%d moved=0 resourceUpdated=%d failed=%d"),
-			LinkedDepositCount, LinkedDepositsResourceUpdated, LinkedDepositFailures);
+			TEXT("ClusteredNodes linked deposits updated: linked=%d moved=0 resourceUpdated=%d incompatiblePendingRemoval=%d failed=%d"),
+			LinkedDepositCount, LinkedDepositsResourceUpdated, LinkedDepositsScheduledForRemoval, LinkedDepositFailures);
 		if (OutLinkedDepositSummary)
 		{
 			*OutLinkedDepositSummary = FString::Printf(
-				TEXT("linked deposits=%d updated=%d failed=%d"),
-				LinkedDepositCount, LinkedDepositsResourceUpdated, LinkedDepositFailures);
+				TEXT("linked deposits=%d updated=%d incompatibleRemoved=%d failed=%d"),
+				LinkedDepositCount, LinkedDepositsResourceUpdated, LinkedDepositsScheduledForRemoval, LinkedDepositFailures);
 		}
 	}
 	else if (OutLinkedDepositSummary)
@@ -1562,32 +1504,57 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		&& LocalResourceRepNotifyFailures == 0
 		&& LinkedDepositFailures == 0)
 	{
+		int32 DestroyedIncompatibleDeposits = 0;
+		for (AFGResourceDeposit* IncompatibleDeposit : LinkedDepositsToDestroyAfterCommit)
+		{
+			if (IsValid(IncompatibleDeposit) && IncompatibleDeposit->Destroy())
+			{
+				++DestroyedIncompatibleDeposits;
+			}
+		}
+		if (DestroyedIncompatibleDeposits > 0)
+		{
+			UE_LOG(LogTemp, Warning,
+				TEXT("ClusteredNodes removed %d linked deposit(s) whose randomized destination does not support finite deposits"),
+				DestroyedIncompatibleDeposits);
+		}
 		UE_LOG(LogTemp, Warning, TEXT("ClusteredNodes assignment verification succeeded"));
 		return true;
 	}
 	else
 	{
 		UE_LOG(LogTemp, Error,
-			TEXT("ClusteredNodes assignment verification failed: nodes=%d assignments=%s authoredTransforms=%s resourcePurityCounts=%s untouchedNodeTypes=%s applied=%d failed=%d repNotifyFailures=%d depositFailures=%d"),
+			TEXT("ClusteredNodes assignment verification failed: nodes=%d assignments=%s authoredTransforms=%s resourcePurityCounts=%s untouchedNodeTypes=%s applied=%d failed=%d repNotifyFailures=%d depositFailures=%d; rolling back %d nodes and %d deposits"),
 			ActorsAfterAssignment.Num(), bAssignmentsMatch ? TEXT("valid") : TEXT("invalid"),
 			bAuthoredTransformsPreserved ? TEXT("valid") : TEXT("invalid"),
 			bCountsMatch ? TEXT("valid") : TEXT("invalid"),
 			bUntouchedNodesPreserved ? TEXT("valid") : TEXT("invalid"),
-			SuccessfulAssignments, FailedAssignments, LocalResourceRepNotifyFailures, LinkedDepositFailures);
+			SuccessfulAssignments, FailedAssignments, LocalResourceRepNotifyFailures, LinkedDepositFailures,
+			NodeSnapshots.Num(), DepositSnapshots.Num());
+		RollbackAppliedMutations();
 	}
 	return false;
 }
 
-bool AClusteredNodesSubsystem::IsRerollRequesterAuthorized(AFGPlayerController* RequestingPlayer) const
+bool AClusteredNodesSubsystem::IsRerollRequesterAuthorized(
+	AFGPlayerController* RequestingPlayer,
+	const bool bIsPlayerSender) const
 {
+	// Non-player command senders (such as dedicated server console / RCON) are trusted when executing on authority.
+	if (!bIsPlayerSender)
+	{
+		return HasAuthority() && RequestingPlayer == nullptr;
+	}
+
 	if (!RequestingPlayer)
 	{
 		return false;
 	}
 
-	// Standalone has exactly one local player. Networked sessions require the game's replicated
-	// native server-admin state; no mod-specific administrator list is maintained.
-	if (GetNetMode() == NM_Standalone)
+	// Standalone and the listen-server host are local authoritative players. Remote clients
+	// and dedicated-server players require Satisfactory's replicated server-admin state.
+	const ENetMode NetMode = GetNetMode();
+	if (NetMode == NM_Standalone || (NetMode == NM_ListenServer && RequestingPlayer->IsLocalController()))
 	{
 		return RequestingPlayer->IsLocalController();
 	}
@@ -1602,6 +1569,7 @@ bool AClusteredNodesSubsystem::HasRerollSafetyBlockers(int32& OutOccupiedNodeCou
 	OutRadarTowerCount = 0;
 
 	TSet<const AFGResourceNode*> RandomizedDestinationNodes;
+	TSet<const AFGResourceNode*> OccupiedNodes;
 	for (TActorIterator<AFGResourceNode> It(GetWorld()); It; ++It)
 	{
 		const AFGResourceNode* ResourceNode = *It;
@@ -1610,19 +1578,20 @@ bool AClusteredNodesSubsystem::HasRerollSafetyBlockers(int32& OutOccupiedNodeCou
 			&& ResourceNode->GetResourceClass())
 		{
 			RandomizedDestinationNodes.Add(ResourceNode);
+			if (ResourceNode->IsOccupied())
+			{
+				OccupiedNodes.Add(ResourceNode);
+			}
 		}
 	}
 
-	constexpr int32 ExpectedNodeCount = 459;
-	if (RandomizedDestinationNodes.Num() != ExpectedNodeCount)
+	if (RandomizedDestinationNodes.IsEmpty())
 	{
 		UE_LOG(LogTemp, Error,
-			TEXT("ClusteredNodes reroll safety preflight failed: expected %d normal destinations but found %d"),
-			ExpectedNodeCount, RandomizedDestinationNodes.Num());
+			TEXT("ClusteredNodes reroll safety preflight failed: no eligible normal resource destinations found"));
 		return true;
 	}
 
-	TSet<const AFGResourceNode*> OccupiedNodes;
 	for (TActorIterator<AFGBuildableResourceExtractorBase> It(GetWorld()); It; ++It)
 	{
 		const AFGBuildableResourceExtractorBase* Extractor = *It;
@@ -1689,7 +1658,8 @@ FString AClusteredNodesSubsystem::BuildPlannedResourceSummary() const
 bool AClusteredNodesSubsystem::ExecuteManualReroll(
 	AFGPlayerController* RequestingPlayer,
 	const FString& RequesterName,
-	FString& OutResult)
+	FString& OutResult,
+	const bool bIsPlayerSender)
 {
 	if (!HasAuthority())
 	{
@@ -1697,7 +1667,7 @@ bool AClusteredNodesSubsystem::ExecuteManualReroll(
 		UE_LOG(LogTemp, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
 		return false;
 	}
-	if (!IsRerollRequesterAuthorized(RequestingPlayer))
+	if (!IsRerollRequesterAuthorized(RequestingPlayer, bIsPlayerSender))
 	{
 		OutResult = TEXT("ClusteredNodes reroll refused: requester is not authorized.");
 		UE_LOG(LogTemp, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
@@ -1747,7 +1717,7 @@ bool AClusteredNodesSubsystem::ExecuteManualReroll(
 		return false;
 	}
 
-	FScopedBoolReset RerollInProgressGuard(bRerollInProgress);
+	ClusteredNodesSubsystemInternal::FScopedBoolReset RerollInProgressGuard(bRerollInProgress);
 	const int32 OldSeed = RandomizationSeed;
 	int32 CandidateSeed = static_cast<int32>(FGuid::NewGuid().A);
 	while (CandidateSeed == OldSeed)
@@ -1759,8 +1729,9 @@ bool AClusteredNodesSubsystem::ExecuteManualReroll(
 		*RequesterName, OldSeed, CandidateSeed);
 
 	CollectResourceNodes();
+	const int32 EligibleNodeCount = ClusteredNodes.Num() + NonClusteredNodes.Num();
 	BuildPlannedLayout(CandidateSeed);
-	if (PlannedLayout.Num() != 459)
+	if (EligibleNodeCount == 0 || PlannedLayout.Num() != EligibleNodeCount)
 	{
 		OutResult = TEXT("ClusteredNodes reroll refused: planning or validation failed; no changes were made.");
 		UE_LOG(LogTemp, Error, TEXT("%s requester=%s oldSeed=%d candidateSeed=%d"),
@@ -1779,12 +1750,14 @@ bool AClusteredNodesSubsystem::ExecuteManualReroll(
 	FString LinkedDepositSummary;
 	if (!ApplyPlannedLayout(&LinkedDepositSummary, false))
 	{
-		OutResult = TEXT("ClusteredNodes reroll failed during application verification; candidate seed was not committed.");
+		OutResult = TEXT("ClusteredNodes reroll failed during application verification; changes were rolled back and candidate seed was not committed.");
 		UE_LOG(LogTemp, Error, TEXT("%s requester=%s oldSeed=%d candidateSeed=%d"),
 			*OutResult, *RequesterName, OldSeed, CandidateSeed);
 		return false;
 	}
 
+	InvalidateResourceScannerCaches();
+	ClearDeferredLinkedDeposits();
 	int32 LoadedLinkedDepositCount = 0;
 	const int32 DestroyedLinkedDepositCount = DestroyLoadedLinkedDeposits(nullptr, LoadedLinkedDepositCount);
 	UE_LOG(LogTemp, Warning,
@@ -1797,7 +1770,8 @@ bool AClusteredNodesSubsystem::ExecuteManualReroll(
 	RandomizationSeed = CandidateSeed;
 	bClusteredNodesInitialized = true;
 	bLinkedDepositsRemovedByReroll = true;
-	RegisterLinkedDepositRemovalHandler();
+	bInitialLinkedDepositSweepCompleted = true;
+	RegisterLinkedDepositHandler();
 	const FString ResourceSummary = BuildPlannedResourceSummary();
 	OutResult = FString::Printf(
 		TEXT("ClusteredNodes reroll succeeded: %d -> %d; assignments=%d; %s; %s; final verification succeeded."),

@@ -7,7 +7,7 @@
 
 AClusteredNodesRerollCommand::AClusteredNodesRerollCommand()
 {
-	bOnlyUsableByPlayer = true;
+	bOnlyUsableByPlayer = false;
 	MinNumberOfArguments = 0;
 	CommandName = TEXT("ClusteredNodes.Reroll");
 	Usage = FText::FromString(TEXT("/ClusteredNodes.Reroll"));
@@ -38,10 +38,12 @@ EExecutionStatus AClusteredNodesRerollCommand::ExecuteCommand_Implementation(
 		return EExecutionStatus::UNCOMPLETED;
 	}
 
+	const bool bIsPlayerSender = Sender ? Sender->IsPlayerSender() : true;
 	const bool bSucceeded = ClusteredNodesSubsystem->ExecuteManualReroll(
 		RequestingPlayer,
 		Sender ? Sender->GetSenderName() : TEXT("[unknown]"),
-		Result);
+		Result,
+		bIsPlayerSender);
 	if (Sender)
 	{
 		Sender->SendChatMessage(Result, bSucceeded ? FLinearColor::Green : FLinearColor::Red);

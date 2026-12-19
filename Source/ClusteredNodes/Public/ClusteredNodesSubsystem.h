@@ -1,59 +1,12 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "ClusteredNodesPlanner.h"
 #include "FGSaveInterface.h"
 #include "Subsystem/ModSubsystem.h"
 #include "UObject/SoftObjectPath.h"
 #include "Resources/FGResourceNode.h"
 #include "ClusteredNodesSubsystem.generated.h"
-
-USTRUCT()
-struct FClusteredNodeData
-{
-	GENERATED_BODY()
-
-	UPROPERTY()
-	FName ResourceClass = NAME_None;
-
-	UPROPERTY()
-	FVector Location = FVector::ZeroVector;
-
-	UPROPERTY()
-	FRotator Rotation = FRotator::ZeroRotator;
-
-	UPROPERTY()
-	TEnumAsByte<EResourcePurity> Purity = EResourcePurity::RP_Normal;
-
-	UPROPERTY()
-	TEnumAsByte<EResourceAmount> Amount = EResourceAmount::RA_Infinite;
-
-	UPROPERTY()
-	EResourceForm ResourceForm = EResourceForm::RF_INVALID;
-};
-
-USTRUCT()
-struct FClusteredNodePlannedAssignment
-{
-	GENERATED_BODY()
-
-	UPROPERTY()
-	FName ResourceClass = NAME_None;
-
-	UPROPERTY()
-	FVector DestinationLocation = FVector::ZeroVector;
-
-	UPROPERTY()
-	FRotator DestinationRotation = FRotator::ZeroRotator;
-
-	UPROPERTY()
-	TEnumAsByte<EResourcePurity> Purity = EResourcePurity::RP_Normal;
-
-	UPROPERTY()
-	TEnumAsByte<EResourceAmount> Amount = EResourceAmount::RA_Infinite;
-
-	UPROPERTY()
-	EResourceForm ResourceForm = EResourceForm::RF_INVALID;
-};
 
 UCLASS()
 class CLUSTEREDNODES_API AClusteredNodesSubsystem : public AModSubsystem, public IFGSaveInterface
@@ -64,7 +17,11 @@ public:
 	AClusteredNodesSubsystem();
 
 	/** Executes the early-game reroll after checking authority, authorization, and world safety. */
-	bool ExecuteManualReroll(class AFGPlayerController* RequestingPlayer, const FString& RequesterName, FString& OutResult);
+	bool ExecuteManualReroll(
+		class AFGPlayerController* RequestingPlayer,
+		const FString& RequesterName,
+		FString& OutResult,
+		bool bIsPlayerSender = true);
 
 protected:
 	virtual void BeginPlay() override;
@@ -87,23 +44,32 @@ private:
 	bool ApplyPlannedLayout(FString* OutLinkedDepositSummary = nullptr, bool bUpdateLinkedDeposits = true);
 	bool RebuildRandomizedNodeIdentitySet();
 	int32 DestroyLoadedLinkedDeposits(class ULevel* Level, int32& OutLoadedLinkedDepositCount);
-	void ActivateLinkedDepositRemoval();
-	void RegisterLinkedDepositRemovalHandler();
-	void UnregisterLinkedDepositRemovalHandler();
+	void SyncLoadedLinkedDeposits(class ULevel* Level, int32& OutLoadedLinkedDepositCount, int32& OutUpdatedCount, int32& OutDestroyedCount);
+	bool SyncSolidLinkedDeposit(class AFGResourceDeposit* Deposit, TSubclassOf<class UFGResourceDescriptor> DesiredResource) const;
+	void ActivateLinkedDepositManagement();
+	void RegisterLinkedDepositHandler();
+	void UnregisterLinkedDepositHandler();
 	void HandleLevelAddedToWorld(class ULevel* InLevel, class UWorld* InWorld);
 	void QueueLinkedDepositsFromStreamingLevel(class ULevel* Level);
-	void ProcessDeferredLinkedDepositRemoval();
-	void ClearDeferredLinkedDepositRemoval();
-	bool IsRerollRequesterAuthorized(class AFGPlayerController* RequestingPlayer) const;
+	void QueueAllLoadedLinkedDeposits();
+	void ProcessDeferredLinkedDeposits();
+	void ClearDeferredLinkedDeposits();
+	void InvalidateResourceScannerCaches() const;
+	bool IsRerollRequesterAuthorized(class AFGPlayerController* RequestingPlayer, bool bIsPlayerSender) const;
 	bool HasRerollSafetyBlockers(int32& OutOccupiedNodeCount, int32& OutRadarTowerCount) const;
 	FString BuildPlannedResourceSummary() const;
 	static bool IsClusteredResource(FName ResourceClass);
+	static bool CanDepositUseResource(TSubclassOf<class UFGResourceDescriptor> ResourceClass);
 
 	UPROPERTY(SaveGame)
 	int32 RandomizationSeed = 0;
 
 	UPROPERTY(SaveGame)
 	bool bClusteredNodesInitialized = false;
+
+	/** Set when initial generation was intentionally skipped (existing factories or incompatible world preset). */
+	UPROPERTY(SaveGame)
+	bool bAutoGenerationSkipped = false;
 
 	/** Set only after a reroll has fully applied and verified; linked finite deposits are then removed natively. */
 	UPROPERTY(SaveGame)
@@ -112,13 +78,13 @@ private:
 	bool bSeedStateHandled = false;
 	bool bGenerateLayoutOnBeginPlay = false;
 	bool bRerollInProgress = false;
-	bool bLinkedDepositRemovalActivated = false;
+	bool bInitialLinkedDepositSweepCompleted = false;
 	double LastRerollAttemptTime = -DBL_MAX;
 	FDelegateHandle LinkedDepositLevelAddedHandle;
 	TSet<FSoftObjectPath> RandomizedNodeSoftPaths;
-	TSet<TWeakObjectPtr<class AFGResourceDeposit>> PendingLinkedDepositRemovals;
-	FTimerHandle DeferredLinkedDepositRemovalTimerHandle;
-	bool bDeferredLinkedDepositRemovalScheduled = false;
+	TSet<TWeakObjectPtr<class AFGResourceDeposit>> PendingLinkedDeposits;
+	FTimerHandle DeferredLinkedDepositTimerHandle;
+	bool bDeferredLinkedDepositProcessingScheduled = false;
 
 	UPROPERTY()
 	TArray<FClusteredNodeData> ClusteredNodes;
