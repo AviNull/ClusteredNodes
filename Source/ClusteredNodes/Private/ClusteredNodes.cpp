@@ -2,6 +2,8 @@
 
 #include "ClusteredNodes.h"
 
+DEFINE_LOG_CATEGORY(LogClusteredNodes);
+
 #define LOCTEXT_NAMESPACE "FClusteredNodesModule"
 
 void FClusteredNodesModule::StartupModule()

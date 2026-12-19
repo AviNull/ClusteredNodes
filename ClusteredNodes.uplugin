@@ -1,15 +1,15 @@
 {
 	"FileVersion": 3,
-	"Version": 1,
-	"VersionName": "1.1.0",
+	"Version": 2,
+	"VersionName": "1.2.0",
 	"FriendlyName": "ClusteredNodes",
 	"Description": "Randomizes normal resource nodes into convenient same-resource clusters while preserving resource inventory and purity; each save keeps its generated layout and supports a protected early-game reroll.",
 	"Category": "Modding",
 	"CreatedBy": "AviNull",
-	"CreatedByURL": "",
-	"DocsURL": "",
+	"CreatedByURL": "https://github.com/AviNull",
+	"DocsURL": "https://github.com/AviNull/ClusteredNodes",
 	"MarketplaceURL": "",
-	"SupportURL": "",
+	"SupportURL": "https://github.com/AviNull/ClusteredNodes/issues",
 	"CanContainContent": true,
 	"IsBetaVersion": false,
 	"IsExperimentalVersion": false,
@@ -29,6 +29,6 @@
 			"SemVersion": "^3.12.1"
 		}
 	],
-	"SemVersion": "1.1.0",
+	"SemVersion": "1.2.0",
 	"GameVersion": ">=520140"
 }

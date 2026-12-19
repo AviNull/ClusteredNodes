@@ -21,7 +21,13 @@ public:
 		class AFGPlayerController* RequestingPlayer,
 		const FString& RequesterName,
 		FString& OutResult,
-		bool bIsPlayerSender = true);
+		bool bIsPlayerSender = true,
+		TOptional<int32> RequestedSeed = TOptional<int32>());
+
+	/** Builds a human-readable summary of the active seed, status, and live node counts. */
+	FString BuildWorldStatusSummary() const;
+
+	int32 GetActiveSeed() const { return RandomizationSeed; }
 
 protected:
 	virtual void BeginPlay() override;
@@ -58,6 +64,8 @@ private:
 	bool IsRerollRequesterAuthorized(class AFGPlayerController* RequestingPlayer, bool bIsPlayerSender) const;
 	bool HasRerollSafetyBlockers(int32& OutOccupiedNodeCount, int32& OutRadarTowerCount) const;
 	FString BuildPlannedResourceSummary() const;
+	void ReleasePlanningBuffers();
+	void RegisterChatCommands();
 	static bool IsClusteredResource(FName ResourceClass);
 	static bool CanDepositUseResource(TSubclassOf<class UFGResourceDescriptor> ResourceClass);
 
@@ -75,11 +83,15 @@ private:
 	UPROPERTY(SaveGame)
 	bool bLinkedDepositsRemovedByReroll = false;
 
+	/** Effective non-clustered dispersion radius (cm) achieved by the most recent planned layout. */
+	UPROPERTY(SaveGame)
+	float EffectiveNonClusteredDispersionRadius = 0.0f;
+
 	bool bSeedStateHandled = false;
 	bool bGenerateLayoutOnBeginPlay = false;
 	bool bRerollInProgress = false;
 	bool bInitialLinkedDepositSweepCompleted = false;
-	double LastRerollAttemptTime = -DBL_MAX;
+	TOptional<double> LastRerollAttemptTime;
 	FDelegateHandle LinkedDepositLevelAddedHandle;
 	TSet<FSoftObjectPath> RandomizedNodeSoftPaths;
 	TSet<TWeakObjectPtr<class AFGResourceDeposit>> PendingLinkedDeposits;

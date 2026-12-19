@@ -2,6 +2,9 @@
 
 #include "Buildables/FGBuildableRadarTower.h"
 #include "Buildables/FGBuildableResourceExtractorBase.h"
+#include "ClusteredNodes.h"
+#include "ClusteredNodesInfoCommand.h"
+#include "Command/ChatCommandLibrary.h"
 #include "Engine/Level.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -11,6 +14,7 @@
 #include "FGPlayerState.h"
 #include "FGPortableMiner.h"
 #include "FGResourceSettings.h"
+#include "Misc/ScopeExit.h"
 #include "Resources/FGItemDescriptor.h"
 #include "Resources/FGResourceDeposit.h"
 #include "TimerManager.h"
@@ -159,20 +163,30 @@ void AClusteredNodesSubsystem::BeginPlay()
 {
 	Super::BeginPlay();
 
+	if (HasAuthority())
+	{
+		RegisterChatCommands();
+	}
+
 	if (HasAuthority() && !bSeedStateHandled)
 	{
 		InitializeSeedState();
 	}
 	if (HasAuthority() && bSeedStateHandled && bGenerateLayoutOnBeginPlay)
 	{
+		ON_SCOPE_EXIT
+		{
+			ReleasePlanningBuffers();
+		};
+
 		int32 OccupiedNodeCount = 0;
 		int32 RadarTowerCount = 0;
 		if (HasRerollSafetyBlockers(OccupiedNodeCount, RadarTowerCount))
 		{
 			UE_LOG(
-				LogTemp,
+				LogClusteredNodes,
 				Warning,
-				TEXT("ClusteredNodes initial generation skipped: safety blockers detected (occupiedNodes=%d radarTowers=%d); preserving existing layout"),
+				TEXT("Initial generation skipped: safety blockers detected (occupiedNodes=%d radarTowers=%d); preserving existing layout"),
 				OccupiedNodeCount,
 				RadarTowerCount
 			);
@@ -184,6 +198,7 @@ void AClusteredNodesSubsystem::BeginPlay()
 		}
 		else
 		{
+			const float PreviousDispersionRadius = EffectiveNonClusteredDispersionRadius;
 			CollectResourceNodes();
 			const int32 EligibleNodeCount = ClusteredNodes.Num() + NonClusteredNodes.Num();
 			BuildPlannedLayout(RandomizationSeed);
@@ -197,19 +212,21 @@ void AClusteredNodesSubsystem::BeginPlay()
 				}
 				else
 				{
+					EffectiveNonClusteredDispersionRadius = PreviousDispersionRadius;
 					bGenerateLayoutOnBeginPlay = false;
 				}
 			}
 			else if (EligibleNodeCount > 0)
 			{
+				EffectiveNonClusteredDispersionRadius = PreviousDispersionRadius;
 				const AFGGameState* GameState = GetWorld() ? GetWorld()->GetGameState<AFGGameState>() : nullptr;
 				const uint8 NativeRandomizationMode = GameState
 					? static_cast<uint8>(GameState->GetNodeRandomization())
 					: 0;
 				UE_LOG(
-					LogTemp,
+					LogClusteredNodes,
 					Error,
-					TEXT("ClusteredNodes initial generation skipped: planning failed for %d eligible nodes (nativeNodeRandomization=%u); save will not retry auto-generation on reload"),
+					TEXT("Initial generation skipped: planning failed for %d eligible nodes (nativeNodeRandomization=%u); save will not retry auto-generation on reload"),
 					EligibleNodeCount,
 					NativeRandomizationMode
 				);
@@ -218,10 +235,11 @@ void AClusteredNodesSubsystem::BeginPlay()
 			}
 			else
 			{
+				EffectiveNonClusteredDispersionRadius = PreviousDispersionRadius;
 				UE_LOG(
-					LogTemp,
+					LogClusteredNodes,
 					Error,
-					TEXT("ClusteredNodes initial generation deferred: no eligible normal resource nodes found in world")
+					TEXT("Initial generation deferred: no eligible normal resource nodes found in world")
 				);
 				bGenerateLayoutOnBeginPlay = false;
 			}
@@ -239,14 +257,24 @@ void AClusteredNodesSubsystem::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	ClearDeferredLinkedDeposits();
 	bInitialLinkedDepositSweepCompleted = false;
 	RandomizedNodeSoftPaths.Reset();
+	ReleasePlanningBuffers();
 
-	// These arrays contain actor-derived state from this world only. Clear them before a map
-	// transition so no stale references or planned data survive subsystem teardown.
+	Super::EndPlay(EndPlayReason);
+}
+
+void AClusteredNodesSubsystem::ReleasePlanningBuffers()
+{
 	ClusteredNodes.Reset();
 	NonClusteredNodes.Reset();
 	PlannedLayout.Reset();
+}
 
-	Super::EndPlay(EndPlayReason);
+void AClusteredNodesSubsystem::RegisterChatCommands()
+{
+	if (AChatCommandSubsystem* ChatCommands = AChatCommandSubsystem::Get(this))
+	{
+		ChatCommands->RegisterCommand(TEXT("ClusteredNodes"), AClusteredNodesInfoCommand::StaticClass());
+	}
 }
 
 void AClusteredNodesSubsystem::PostLoadGame_Implementation(const int32 SaveVersion, const int32 GameVersion)
@@ -272,15 +300,15 @@ void AClusteredNodesSubsystem::InitializeSeedState()
 	{
 		bSeedStateHandled = true;
 		UE_LOG(
-			LogTemp,
-			Warning,
-			TEXT("ClusteredNodes loaded existing save with seed: %d"),
+			LogClusteredNodes,
+			Display,
+			TEXT("Loaded existing save with seed: %d"),
 			RandomizationSeed
 		);
 		UE_LOG(
-			LogTemp,
-			Warning,
-			TEXT("ClusteredNodes existing randomized layout restored by save; skipping generation and assignment")
+			LogClusteredNodes,
+			Log,
+			TEXT("Existing randomized layout restored by save; skipping generation and assignment")
 		);
 		return;
 	}
@@ -289,9 +317,9 @@ void AClusteredNodesSubsystem::InitializeSeedState()
 	{
 		bSeedStateHandled = true;
 		UE_LOG(
-			LogTemp,
+			LogClusteredNodes,
 			Warning,
-			TEXT("ClusteredNodes auto-generation was previously skipped for this save; preserving existing layout")
+			TEXT("Auto-generation was previously skipped for this save; preserving existing layout")
 		);
 		return;
 	}
@@ -300,9 +328,9 @@ void AClusteredNodesSubsystem::InitializeSeedState()
 	RandomizationSeed = static_cast<int32>(FGuid::NewGuid().A);
 	bGenerateLayoutOnBeginPlay = true;
 	UE_LOG(
-		LogTemp,
-		Warning,
-		TEXT("ClusteredNodes initialized new save with seed: %d"),
+		LogClusteredNodes,
+		Display,
+		TEXT("Initialized new save with seed: %d"),
 		RandomizationSeed
 	);
 }
@@ -361,8 +389,8 @@ bool AClusteredNodesSubsystem::RebuildRandomizedNodeIdentitySet()
 
 	if (RandomizedNodeSoftPaths.IsEmpty())
 	{
-		UE_LOG(LogTemp, Warning,
-			TEXT("ClusteredNodes linked-deposit management deferred: no eligible normal resource node identities loaded yet"));
+		UE_LOG(LogClusteredNodes, Warning,
+			TEXT("Linked-deposit management deferred: no eligible normal resource node identities loaded yet"));
 		return false;
 	}
 
@@ -397,7 +425,7 @@ int32 AClusteredNodesSubsystem::DestroyLoadedLinkedDeposits(
 			}
 			else
 			{
-				UE_LOG(LogTemp, Error,
+				UE_LOG(LogClusteredNodes, Error,
 					TEXT("ClusteredNodes linked-deposit removal failed: deposit=%s"),
 					*Deposit->GetPathName());
 			}
@@ -441,7 +469,7 @@ bool AClusteredNodesSubsystem::SyncSolidLinkedDeposit(
 
 	if (!ResourcesLeftProperty || !DepositEmptiedProperty || !DepositTableRepNotify || !DepositResourceRepNotify)
 	{
-		UE_LOG(LogTemp, Error,
+		UE_LOG(LogClusteredNodes, Error,
 			TEXT("ClusteredNodes linked deposit sync failed: deposit=%s missing reflection hook or property"),
 			*Deposit->GetPathName());
 		return false;
@@ -523,7 +551,7 @@ void AClusteredNodesSubsystem::SyncLoadedLinkedDeposits(
 			}
 			else
 			{
-				UE_LOG(LogTemp, Error,
+				UE_LOG(LogClusteredNodes, Error,
 					TEXT("ClusteredNodes failed to remove incompatible linked deposit=%s for non-solid resource=%s"),
 					*Deposit->GetPathName(), *DesiredResource->GetName());
 			}
@@ -541,8 +569,8 @@ void AClusteredNodesSubsystem::SyncLoadedLinkedDeposits(
 		}
 		else
 		{
-			UE_LOG(LogTemp, Warning,
-				TEXT("ClusteredNodes removing linked deposit=%s after sync mismatch for resource=%s"),
+			UE_LOG(LogClusteredNodes, Warning,
+				TEXT("Removing linked deposit=%s after sync mismatch for resource=%s"),
 				*Deposit->GetPathName(), *DesiredResource->GetName());
 			if (Deposit->Destroy())
 			{
@@ -608,8 +636,8 @@ void AClusteredNodesSubsystem::ActivateLinkedDepositManagement()
 	{
 		int32 LoadedLinkedDepositCount = 0;
 		const int32 DestroyedDepositCount = DestroyLoadedLinkedDeposits(nullptr, LoadedLinkedDepositCount);
-		UE_LOG(LogTemp, Warning,
-			TEXT("ClusteredNodes linked deposits removed after reroll: loaded=%d destroyed=%d"),
+		UE_LOG(LogClusteredNodes, Display,
+			TEXT("Linked deposits removed after reroll: loaded=%d destroyed=%d"),
 			LoadedLinkedDepositCount, DestroyedDepositCount);
 	}
 	else
@@ -620,8 +648,8 @@ void AClusteredNodesSubsystem::ActivateLinkedDepositManagement()
 		SyncLoadedLinkedDeposits(nullptr, LoadedLinkedDepositCount, UpdatedDepositCount, DestroyedDepositCount);
 		if (UpdatedDepositCount > 0 || DestroyedDepositCount > 0)
 		{
-			UE_LOG(LogTemp, Warning,
-				TEXT("ClusteredNodes linked deposits synced on load: loaded=%d updated=%d destroyedIncompatible=%d"),
+			UE_LOG(LogClusteredNodes, Display,
+				TEXT("Linked deposits synced on load: loaded=%d updated=%d destroyedIncompatible=%d"),
 				LoadedLinkedDepositCount, UpdatedDepositCount, DestroyedDepositCount);
 		}
 	}
@@ -690,8 +718,8 @@ void AClusteredNodesSubsystem::QueueLinkedDepositsFromStreamingLevel(ULevel* Lev
 		return;
 	}
 
-	UE_LOG(LogTemp, Warning,
-		TEXT("ClusteredNodes linked deposits queued after streaming: queued=%d mode=%s level=%s"),
+	UE_LOG(LogClusteredNodes, Log,
+		TEXT("Linked deposits queued after streaming: queued=%d mode=%s level=%s"),
 		NewlyQueuedCount,
 		bLinkedDepositsRemovedByReroll ? TEXT("remove") : TEXT("sync"),
 		*Level->GetOutermost()->GetName());
@@ -826,8 +854,8 @@ void AClusteredNodesSubsystem::ProcessDeferredLinkedDeposits()
 
 	if (DestroyedDepositCount > 0 || UpdatedDepositCount > 0)
 	{
-		UE_LOG(LogTemp, Warning,
-			TEXT("ClusteredNodes linked deposits processed after deferred streaming: mode=%s updated=%d destroyed=%d"),
+		UE_LOG(LogClusteredNodes, Log,
+			TEXT("Linked deposits processed after deferred streaming: mode=%s updated=%d destroyed=%d"),
 			bLinkedDepositsRemovedByReroll ? TEXT("remove") : TEXT("sync"),
 			UpdatedDepositCount,
 			DestroyedDepositCount);
@@ -873,8 +901,8 @@ void AClusteredNodesSubsystem::InvalidateResourceScannerCaches() const
 
 	if (InvalidatedCount > 0)
 	{
-		UE_LOG(LogTemp, Warning,
-			TEXT("ClusteredNodes invalidated %d loaded AFGResourceScanner cluster cache(s)"),
+		UE_LOG(LogClusteredNodes, Log,
+			TEXT("Invalidated %d loaded AFGResourceScanner cluster cache(s)"),
 			InvalidatedCount);
 	}
 }
@@ -924,9 +952,9 @@ void AClusteredNodesSubsystem::CollectResourceNodes()
 	}
 
 	UE_LOG(
-		LogTemp,
-		Warning,
-		TEXT("ClusteredNodes captured %d clustered nodes and %d non-clustered nodes (%d total)"),
+		LogClusteredNodes,
+		Log,
+		TEXT("Captured %d clustered nodes and %d non-clustered nodes (%d total)"),
 		ClusteredNodes.Num(),
 		NonClusteredNodes.Num(),
 		ClusteredNodes.Num() + NonClusteredNodes.Num()
@@ -947,22 +975,23 @@ void AClusteredNodesSubsystem::BuildPlannedLayout(const int32 PlanningSeed)
 
 	if (!PlanResult.bSucceeded)
 	{
-		UE_LOG(LogTemp, Error,
-			TEXT("ClusteredNodes planning conflict: %s"),
+		UE_LOG(LogClusteredNodes, Error,
+			TEXT("Planning conflict: %s"),
 			*PlanResult.FailureReason);
 		return;
 	}
 
 	PlannedLayout = MoveTemp(PlanResult.PlannedLayout);
-	UE_LOG(LogTemp, Warning,
-		TEXT("ClusteredNodes cluster exclusion validated: radius=%.0f components=%d assignments=%d"),
+	EffectiveNonClusteredDispersionRadius = PlanResult.EffectiveNonClusteredDispersionRadius;
+	UE_LOG(LogClusteredNodes, Display,
+		TEXT("Cluster exclusion validated: radius=%.0f components=%d assignments=%d"),
 		PlanSettings.ClusterGroupingRadius, PlanResult.DestinationComponentCount, PlannedLayout.Num());
-	UE_LOG(LogTemp, Warning,
-		TEXT("ClusteredNodes non-clustered dispersion validated: targetRadius=%.0f effectiveRadius=%.0f resources=%d assignments=%d"),
+	UE_LOG(LogClusteredNodes, Display,
+		TEXT("Non-clustered dispersion validated: targetRadius=%.0f effectiveRadius=%.0f resources=%d assignments=%d"),
 		PlanSettings.NonClusteredDispersionRadius, PlanResult.EffectiveNonClusteredDispersionRadius,
 		PlanResult.NonClusteredResourceCount, PlanResult.NonClusteredDestinationCount);
-	UE_LOG(LogTemp, Warning,
-		TEXT("ClusteredNodes cluster-site reservation validated: clusterSites=%d clusterDestinations=%d singletonDestinations=%d"),
+	UE_LOG(LogClusteredNodes, Display,
+		TEXT("Cluster-site reservation validated: clusterSites=%d clusterDestinations=%d singletonDestinations=%d"),
 		PlanResult.MultiNodeComponentCount, PlanResult.ClusterDestinationCount, PlanResult.SingletonComponentCount);
 }
 
@@ -1032,7 +1061,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 	const int32 ExpectedNodeCount = EligibleActors.Num();
 	if (ExpectedNodeCount == 0 || PlannedLayout.Num() != ExpectedNodeCount)
 	{
-		UE_LOG(LogTemp, Error,
+		UE_LOG(LogClusteredNodes, Error,
 			TEXT("ClusteredNodes assignment aborted: expected=%d nodes=%d assignments=%d"),
 			ExpectedNodeCount, EligibleActors.Num(), PlannedLayout.Num());
 		return false;
@@ -1076,7 +1105,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		if (!PlannedResourceClass || !*PlannedResourceClass
 			|| !(*PlannedResourceClass)->IsChildOf(UFGResourceDescriptor::StaticClass()))
 		{
-			UE_LOG(LogTemp, Error,
+			UE_LOG(LogClusteredNodes, Error,
 				TEXT("ClusteredNodes assignment aborted: unresolved resource class=%s destination=%s"),
 				*Assignment.ResourceClass.ToString(), *Assignment.DestinationLocation.ToCompactString());
 			return false;
@@ -1084,7 +1113,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 
 		if (Assignment.DestinationNodePath.IsNull())
 		{
-			UE_LOG(LogTemp, Error,
+			UE_LOG(LogClusteredNodes, Error,
 				TEXT("ClusteredNodes assignment aborted: missing DestinationNodePath at location=%s resource=%s"),
 				*Assignment.DestinationLocation.ToCompactString(), *Assignment.ResourceClass.ToString());
 			return false;
@@ -1094,7 +1123,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		AFGResourceNode* DestinationNode = FoundNode ? *FoundNode : nullptr;
 		if (!DestinationNode)
 		{
-			UE_LOG(LogTemp, Error,
+			UE_LOG(LogClusteredNodes, Error,
 				TEXT("ClusteredNodes assignment aborted: no eligible node for path=%s location=%s resource=%s purity=%d"),
 				*Assignment.DestinationNodePath.ToString(), *Assignment.DestinationLocation.ToCompactString(),
 				*Assignment.ResourceClass.ToString(), static_cast<uint8>(Assignment.Purity.GetValue()));
@@ -1103,7 +1132,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 
 		if (UsedDestinationNodes.Contains(DestinationNode))
 		{
-			UE_LOG(LogTemp, Error,
+			UE_LOG(LogClusteredNodes, Error,
 				TEXT("ClusteredNodes assignment aborted: duplicate destination path=%s location=%s"),
 				*Assignment.DestinationNodePath.ToString(), *Assignment.DestinationLocation.ToCompactString());
 			return false;
@@ -1112,7 +1141,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		if (!DestinationNode->GetActorLocation().Equals(Assignment.DestinationLocation, LocationTolerance)
 			|| !DestinationNode->GetActorRotation().Equals(Assignment.DestinationRotation, RotationTolerance))
 		{
-			UE_LOG(LogTemp, Error,
+			UE_LOG(LogClusteredNodes, Error,
 				TEXT("ClusteredNodes assignment aborted: node transform drifted for path=%s expectedLocation=%s actualLocation=%s"),
 				*Assignment.DestinationNodePath.ToString(),
 				*Assignment.DestinationLocation.ToCompactString(),
@@ -1130,7 +1159,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 
 	if (ValidatedAssignments.Num() != ExpectedNodeCount || UsedDestinationNodes.Num() != ExpectedNodeCount)
 	{
-		UE_LOG(LogTemp, Error,
+		UE_LOG(LogClusteredNodes, Error,
 			TEXT("ClusteredNodes assignment aborted: incomplete destination mapping nodes=%d assignments=%d"),
 			UsedDestinationNodes.Num(), ValidatedAssignments.Num());
 		return false;
@@ -1154,7 +1183,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 	{
 		if (!ClusteredNodesSubsystemInternal::FindZeroParamFunction(Validated.DestinationNode, TEXT("OnRep_ResourceClassOverride")))
 		{
-			UE_LOG(LogTemp, Error,
+			UE_LOG(LogClusteredNodes, Error,
 				TEXT("ClusteredNodes assignment aborted: node=%s is missing zero-param OnRep_ResourceClassOverride"),
 				*Validated.DestinationNode->GetPathName());
 			return false;
@@ -1171,7 +1200,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 					|| !ClusteredNodesSubsystemInternal::FindZeroParamFunction(Deposit, TEXT("OnRep_ResourceDepositTableIndex"))
 					|| !ClusteredNodesSubsystemInternal::FindZeroParamFunction(Deposit, TEXT("OnRep_ResourceClassOverride")))
 				{
-					UE_LOG(LogTemp, Error,
+					UE_LOG(LogClusteredNodes, Error,
 						TEXT("ClusteredNodes assignment aborted: linked deposit=%s node=%s lacks a required zero-param refresh path"),
 						Deposit ? *Deposit->GetPathName() : TEXT("null"),
 						*Validated.DestinationNode->GetPathName());
@@ -1184,7 +1213,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 	if (bUpdateLinkedDeposits && bHasCompatibleLinkedDeposits
 		&& (!ResourcesLeftProperty || !DepositEmptiedProperty || !DepositTableIndexProperty))
 	{
-		UE_LOG(LogTemp, Error,
+		UE_LOG(LogClusteredNodes, Error,
 			TEXT("ClusteredNodes assignment aborted: required deposit reflection properties missing (mResourcesLeft=%s mIsEmptied=%s mResourceDepositTableIndex=%s)"),
 			ResourcesLeftProperty ? TEXT("valid") : TEXT("missing"),
 			DepositEmptiedProperty ? TEXT("valid") : TEXT("missing"),
@@ -1311,7 +1340,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		}
 	};
 
-	UE_LOG(LogTemp, Warning, TEXT("ClusteredNodes assignment validated: nodes=%d assignments=%d"),
+	UE_LOG(LogClusteredNodes, Log, TEXT("Assignment validated: nodes=%d assignments=%d"),
 		ExpectedNodeCount, ValidatedAssignments.Num());
 
 	int32 SuccessfulAssignments = 0;
@@ -1336,7 +1365,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		else
 		{
 			++LocalResourceRepNotifyFailures;
-			UE_LOG(LogTemp, Error,
+			UE_LOG(LogClusteredNodes, Error,
 				TEXT("ClusteredNodes local resource RepNotify failed: node=%s class=%s resource=%s reason=zero-param function not found"),
 				*DestinationNode->GetPathName(), *DestinationNode->GetClass()->GetPathName(),
 				*Validated.Assignment.ResourceClass.ToString());
@@ -1355,7 +1384,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		else
 		{
 			++FailedAssignments;
-			UE_LOG(LogTemp, Error,
+			UE_LOG(LogClusteredNodes, Error,
 				TEXT("ClusteredNodes assignment failed: node=%s destination=%s expectedResource=%s actualResource=%s expectedPurity=%d actualPurity=%d"),
 				*DestinationNode->GetPathName(), *Validated.Assignment.DestinationLocation.ToCompactString(),
 				*Validated.Assignment.ResourceClass.ToString(),
@@ -1388,7 +1417,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 				else
 				{
 					++LinkedDepositFailures;
-					UE_LOG(LogTemp, Error,
+					UE_LOG(LogClusteredNodes, Error,
 						TEXT("ClusteredNodes linked deposit update failed: deposit=%s node=%s originalResource=%s desiredResource=%s effectiveResource=%s mResourcesLeft=%d mIsEmptied=%s"),
 						*Deposit->GetPathName(), *DestinationNode->GetPathName(),
 						*OriginalDepositResource.ToString(),
@@ -1403,8 +1432,8 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 
 	if (bUpdateLinkedDeposits)
 	{
-		UE_LOG(LogTemp, Warning,
-			TEXT("ClusteredNodes linked deposits updated: linked=%d moved=0 resourceUpdated=%d incompatiblePendingRemoval=%d failed=%d"),
+		UE_LOG(LogClusteredNodes, Display,
+			TEXT("Linked deposits updated: linked=%d moved=0 resourceUpdated=%d incompatiblePendingRemoval=%d failed=%d"),
 			LinkedDepositCount, LinkedDepositsResourceUpdated, LinkedDepositsScheduledForRemoval, LinkedDepositFailures);
 		if (OutLinkedDepositSummary)
 		{
@@ -1417,7 +1446,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 	{
 		*OutLinkedDepositSummary = TEXT("linked deposits pending post-success removal");
 	}
-	UE_LOG(LogTemp, Warning, TEXT("ClusteredNodes assignment applied: nodes=%d failed=%d"),
+	UE_LOG(LogClusteredNodes, Display, TEXT("Assignment applied: nodes=%d failed=%d"),
 		SuccessfulAssignments, FailedAssignments);
 
 	TArray<FName> AppliedResourceClasses;
@@ -1428,7 +1457,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 	});
 	for (const FName ResourceClass : AppliedResourceClasses)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("ClusteredNodes assignment resource: resource=%s count=%d"),
+		UE_LOG(LogClusteredNodes, Log, TEXT("Assignment resource: resource=%s count=%d"),
 			*ResourceClass.ToString(), AppliedCountsByResource.FindChecked(ResourceClass));
 	}
 
@@ -1459,7 +1488,7 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		if (!Validated.DestinationNode->GetActorTransform().Equals(Validated.AuthoredTransform, LocationTolerance))
 		{
 			bAuthoredTransformsPreserved = false;
-			UE_LOG(LogTemp, Error,
+			UE_LOG(LogClusteredNodes, Error,
 				TEXT("ClusteredNodes assignment verification failed: node=%s authoredTransform=%s actualTransform=%s reason=authored transform changed"),
 				*Validated.DestinationNode->GetPathName(), *Validated.AuthoredTransform.ToHumanReadableString(),
 				*Validated.DestinationNode->GetActorTransform().ToHumanReadableString());
@@ -1514,16 +1543,16 @@ bool AClusteredNodesSubsystem::ApplyPlannedLayout(
 		}
 		if (DestroyedIncompatibleDeposits > 0)
 		{
-			UE_LOG(LogTemp, Warning,
-				TEXT("ClusteredNodes removed %d linked deposit(s) whose randomized destination does not support finite deposits"),
+			UE_LOG(LogClusteredNodes, Display,
+				TEXT("Removed %d linked deposit(s) whose randomized destination does not support finite deposits"),
 				DestroyedIncompatibleDeposits);
 		}
-		UE_LOG(LogTemp, Warning, TEXT("ClusteredNodes assignment verification succeeded"));
+		UE_LOG(LogClusteredNodes, Display, TEXT("Assignment verification succeeded"));
 		return true;
 	}
 	else
 	{
-		UE_LOG(LogTemp, Error,
+		UE_LOG(LogClusteredNodes, Error,
 			TEXT("ClusteredNodes assignment verification failed: nodes=%d assignments=%s authoredTransforms=%s resourcePurityCounts=%s untouchedNodeTypes=%s applied=%d failed=%d repNotifyFailures=%d depositFailures=%d; rolling back %d nodes and %d deposits"),
 			ActorsAfterAssignment.Num(), bAssignmentsMatch ? TEXT("valid") : TEXT("invalid"),
 			bAuthoredTransformsPreserved ? TEXT("valid") : TEXT("invalid"),
@@ -1587,7 +1616,7 @@ bool AClusteredNodesSubsystem::HasRerollSafetyBlockers(int32& OutOccupiedNodeCou
 
 	if (RandomizedDestinationNodes.IsEmpty())
 	{
-		UE_LOG(LogTemp, Error,
+		UE_LOG(LogClusteredNodes, Error,
 			TEXT("ClusteredNodes reroll safety preflight failed: no eligible normal resource destinations found"));
 		return true;
 	}
@@ -1655,47 +1684,113 @@ FString AClusteredNodesSubsystem::BuildPlannedResourceSummary() const
 	return FString::Join(Parts, TEXT(", "));
 }
 
+FString AClusteredNodesSubsystem::BuildWorldStatusSummary() const
+{
+	const TCHAR* StatusText = TEXT("uninitialized");
+	if (bClusteredNodesInitialized)
+	{
+		StatusText = TEXT("initialized");
+	}
+	else if (bAutoGenerationSkipped)
+	{
+		StatusText = TEXT("skipped (preserving existing layout)");
+	}
+
+	const TCHAR* DepositPolicyText = bLinkedDepositsRemovedByReroll
+		? TEXT("removed by reroll")
+		: TEXT("synced on solid nodes");
+
+	TMap<FName, int32> LiveResourceCounts;
+	int32 TotalNormalNodes = 0;
+	if (UWorld* World = GetWorld())
+	{
+		for (TActorIterator<AFGResourceNode> It(World); It; ++It)
+		{
+			const AFGResourceNode* ResourceNode = *It;
+			if (ResourceNode
+				&& ResourceNode->GetResourceNodeType() == EResourceNodeType::Node
+				&& ResourceNode->GetResourceClass())
+			{
+				++TotalNormalNodes;
+				LiveResourceCounts.FindOrAdd(ResourceNode->GetResourceClass()->GetFName())++;
+			}
+		}
+	}
+
+	TArray<FName> ResourceClasses;
+	LiveResourceCounts.GetKeys(ResourceClasses);
+	ResourceClasses.Sort([](const FName Left, const FName Right)
+	{
+		return Left.ToString() < Right.ToString();
+	});
+
+	TArray<FString> Parts;
+	Parts.Reserve(ResourceClasses.Num());
+	for (const FName ResourceClass : ResourceClasses)
+	{
+		Parts.Add(FString::Printf(TEXT("%s=%d"), *ResourceClass.ToString(), LiveResourceCounts.FindChecked(ResourceClass)));
+	}
+
+	const FClusteredNodesPlanSettings DefaultSettings;
+	const float ReportedDispersionMeters = (EffectiveNonClusteredDispersionRadius > 0.0f
+		? EffectiveNonClusteredDispersionRadius
+		: DefaultSettings.NonClusteredDispersionRadius) / 100.0f;
+
+	return FString::Printf(
+		TEXT("ClusteredNodes: status=%s; seed=%d; nodes=%d; clusterRadius=%.0fm; dispersionRadius=%.0fm; linkedDeposits=%s; resources=[%s]"),
+		StatusText,
+		RandomizationSeed,
+		TotalNormalNodes,
+		DefaultSettings.ClusterGroupingRadius / 100.0f,
+		ReportedDispersionMeters,
+		DepositPolicyText,
+		*FString::Join(Parts, TEXT(", ")));
+}
+
 bool AClusteredNodesSubsystem::ExecuteManualReroll(
 	AFGPlayerController* RequestingPlayer,
 	const FString& RequesterName,
 	FString& OutResult,
-	const bool bIsPlayerSender)
+	const bool bIsPlayerSender,
+	const TOptional<int32> RequestedSeed)
 {
 	if (!HasAuthority())
 	{
 		OutResult = TEXT("ClusteredNodes reroll refused: command must execute on the server.");
-		UE_LOG(LogTemp, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
+		UE_LOG(LogClusteredNodes, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
 		return false;
 	}
 	if (!IsRerollRequesterAuthorized(RequestingPlayer, bIsPlayerSender))
 	{
 		OutResult = TEXT("ClusteredNodes reroll refused: requester is not authorized.");
-		UE_LOG(LogTemp, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
+		UE_LOG(LogClusteredNodes, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
 		return false;
 	}
 	if (!bClusteredNodesInitialized || bGenerateLayoutOnBeginPlay)
 	{
 		OutResult = TEXT("ClusteredNodes reroll refused: the saved layout is not initialized yet.");
-		UE_LOG(LogTemp, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
+		UE_LOG(LogClusteredNodes, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
 		return false;
 	}
 	if (bRerollInProgress)
 	{
 		OutResult = TEXT("ClusteredNodes reroll refused: another reroll is already executing.");
-		UE_LOG(LogTemp, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
+		UE_LOG(LogClusteredNodes, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
 		return false;
 	}
 
 	constexpr double RerollCooldownSeconds = 10.0;
 	const double Now = FPlatformTime::Seconds();
-	const double RemainingCooldown = RerollCooldownSeconds - (Now - LastRerollAttemptTime);
-	if (RemainingCooldown > 0.0)
+	if (LastRerollAttemptTime.IsSet())
 	{
-		OutResult = FString::Printf(TEXT("ClusteredNodes reroll refused: cooldown active (%.1f seconds remaining)."), RemainingCooldown);
-		UE_LOG(LogTemp, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
-		return false;
+		const double RemainingCooldown = RerollCooldownSeconds - (Now - LastRerollAttemptTime.GetValue());
+		if (RemainingCooldown > 0.0)
+		{
+			OutResult = FString::Printf(TEXT("ClusteredNodes reroll refused: cooldown active (%.1f seconds remaining)."), RemainingCooldown);
+			UE_LOG(LogClusteredNodes, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
+			return false;
+		}
 	}
-	LastRerollAttemptTime = Now;
 
 	int32 OccupiedNodeCount = 0;
 	int32 RadarTowerCount = 0;
@@ -1713,36 +1808,54 @@ bool AClusteredNodesSubsystem::ExecuteManualReroll(
 		{
 			OutResult = TEXT("ClusteredNodes reroll refused: resource-node safety preflight failed.");
 		}
-		UE_LOG(LogTemp, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
+		UE_LOG(LogClusteredNodes, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
 		return false;
 	}
 
+	LastRerollAttemptTime = Now;
+
 	ClusteredNodesSubsystemInternal::FScopedBoolReset RerollInProgressGuard(bRerollInProgress);
+	ON_SCOPE_EXIT
+	{
+		ReleasePlanningBuffers();
+	};
+
 	const int32 OldSeed = RandomizationSeed;
-	int32 CandidateSeed = static_cast<int32>(FGuid::NewGuid().A);
-	while (CandidateSeed == OldSeed)
+	const float PreviousDispersionRadius = EffectiveNonClusteredDispersionRadius;
+	int32 CandidateSeed = 0;
+	if (RequestedSeed.IsSet())
+	{
+		CandidateSeed = RequestedSeed.GetValue();
+	}
+	else
 	{
 		CandidateSeed = static_cast<int32>(FGuid::NewGuid().A);
+		while (CandidateSeed == OldSeed)
+		{
+			CandidateSeed = static_cast<int32>(FGuid::NewGuid().A);
+		}
 	}
-	UE_LOG(LogTemp, Warning,
-		TEXT("ClusteredNodes reroll beginning: requester=%s oldSeed=%d candidateSeed=%d"),
-		*RequesterName, OldSeed, CandidateSeed);
+	UE_LOG(LogClusteredNodes, Display,
+		TEXT("Reroll beginning: requester=%s oldSeed=%d candidateSeed=%d explicitSeed=%s"),
+		*RequesterName, OldSeed, CandidateSeed, RequestedSeed.IsSet() ? TEXT("true") : TEXT("false"));
 
 	CollectResourceNodes();
 	const int32 EligibleNodeCount = ClusteredNodes.Num() + NonClusteredNodes.Num();
 	BuildPlannedLayout(CandidateSeed);
 	if (EligibleNodeCount == 0 || PlannedLayout.Num() != EligibleNodeCount)
 	{
+		EffectiveNonClusteredDispersionRadius = PreviousDispersionRadius;
 		OutResult = TEXT("ClusteredNodes reroll refused: planning or validation failed; no changes were made.");
-		UE_LOG(LogTemp, Error, TEXT("%s requester=%s oldSeed=%d candidateSeed=%d"),
+		UE_LOG(LogClusteredNodes, Error, TEXT("%s requester=%s oldSeed=%d candidateSeed=%d"),
 			*OutResult, *RequesterName, OldSeed, CandidateSeed);
 		return false;
 	}
 
 	if (!RebuildRandomizedNodeIdentitySet())
 	{
+		EffectiveNonClusteredDispersionRadius = PreviousDispersionRadius;
 		OutResult = TEXT("ClusteredNodes reroll refused: randomized node identity preflight failed; no changes were made.");
-		UE_LOG(LogTemp, Error, TEXT("%s requester=%s oldSeed=%d candidateSeed=%d"),
+		UE_LOG(LogClusteredNodes, Error, TEXT("%s requester=%s oldSeed=%d candidateSeed=%d"),
 			*OutResult, *RequesterName, OldSeed, CandidateSeed);
 		return false;
 	}
@@ -1750,8 +1863,9 @@ bool AClusteredNodesSubsystem::ExecuteManualReroll(
 	FString LinkedDepositSummary;
 	if (!ApplyPlannedLayout(&LinkedDepositSummary, false))
 	{
+		EffectiveNonClusteredDispersionRadius = PreviousDispersionRadius;
 		OutResult = TEXT("ClusteredNodes reroll failed during application verification; changes were rolled back and candidate seed was not committed.");
-		UE_LOG(LogTemp, Error, TEXT("%s requester=%s oldSeed=%d candidateSeed=%d"),
+		UE_LOG(LogClusteredNodes, Error, TEXT("%s requester=%s oldSeed=%d candidateSeed=%d"),
 			*OutResult, *RequesterName, OldSeed, CandidateSeed);
 		return false;
 	}
@@ -1760,8 +1874,8 @@ bool AClusteredNodesSubsystem::ExecuteManualReroll(
 	ClearDeferredLinkedDeposits();
 	int32 LoadedLinkedDepositCount = 0;
 	const int32 DestroyedLinkedDepositCount = DestroyLoadedLinkedDeposits(nullptr, LoadedLinkedDepositCount);
-	UE_LOG(LogTemp, Warning,
-		TEXT("ClusteredNodes linked deposits removed after reroll: loaded=%d destroyed=%d"),
+	UE_LOG(LogClusteredNodes, Display,
+		TEXT("Linked deposits removed after reroll: loaded=%d destroyed=%d"),
 		LoadedLinkedDepositCount, DestroyedLinkedDepositCount);
 	LinkedDepositSummary = FString::Printf(
 		TEXT("linked deposits removed: loaded=%d destroyed=%d"),
@@ -1776,6 +1890,6 @@ bool AClusteredNodesSubsystem::ExecuteManualReroll(
 	OutResult = FString::Printf(
 		TEXT("ClusteredNodes reroll succeeded: %d -> %d; assignments=%d; %s; %s; final verification succeeded."),
 		OldSeed, CandidateSeed, PlannedLayout.Num(), *ResourceSummary, *LinkedDepositSummary);
-	UE_LOG(LogTemp, Warning, TEXT("%s requester=%s"), *OutResult, *RequesterName);
+	UE_LOG(LogClusteredNodes, Display, TEXT("%s requester=%s"), *OutResult, *RequesterName);
 	return true;
 }
