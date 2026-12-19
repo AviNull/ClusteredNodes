@@ -1,6 +1,6 @@
 {
 	"FileVersion": 3,
-	"Version": 2,
+	"Version": 1,
 	"VersionName": "1.2.0",
 	"FriendlyName": "ClusteredNodes",
 	"Description": "Randomizes normal resource nodes into convenient same-resource clusters while preserving resource inventory and purity; each save keeps its generated layout and supports a protected early-game reroll.",
